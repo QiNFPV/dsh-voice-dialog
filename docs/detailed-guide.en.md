@@ -17,7 +17,7 @@ Microphone (VAD) → MediaRecorder → decodeAudioData → 16k WAV
 Host routes: `/voice-tutor/stt`, `/voice-tutor/correct`, `/voice-tutor/arm`,
 `/voice-tutor/audio`, `/voice-tutor/voices`, `/voice-tutor/config`,
 `/voice-tutor/whisper-update`, `/voice-tutor/whisper-update/check`,
-`/voice-tutor/whisper-update/apply`, `/voice-tutor/open`, `/voice-tutor/debug`.
+`/voice-tutor/whisper-update/apply`, `/voice-tutor/debug`.
 
 ## Voice session behaviour
 

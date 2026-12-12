@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
     const SPEECH_RMS = 0.015;     // 说话音量门槛
     const AFTER_SEND_MS = 900;   // 发送后多久恢复收音
     const POLL_MS = 700;         // 取音频轮询间隔
-    const IDLE_MS = 10000;       // 20 秒没有语音输入就自动退出
+    const IDLE_MS = 20000;       // 20 秒没有语音输入就自动退出（等回复期间不计时）
     const BARGE_BASE_MS = 400;   // 开头这段时间只测回声基线，不响应打断
     const BARGE_MIN_RMS = 0.012;  // 打断的绝对下限
     const BARGE_HOLD_MS = 150;   // 超过阈值需要持续多久
@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
         noteNotHeard: '没听清，请再说一次',
         noteCorrected: '已纠错 · 2 秒后发送',
         noteInputUnavailable: '输入框不可用',
+        noteHostIncompat: '宿主版本不兼容或插件未加载，重启 DSH 试试',
         noteSttFailed: '转写失败：${err}',
         noteMicFailed: '麦克风不可用：${err}',
         noteWuCheckFailed: 'Whisper 检查失败：${err}',
@@ -101,8 +102,10 @@ window.__ModuleLoader__.load({
         wuAutoLabel: '自动检查本地 Whisper 更新',
         interval: '检查间隔',
         everyNHours: '每 ${n} 小时',
+        asrLangTitle: '识别语言',
+        asrLangHint: '固定成某一种语言后不再自动判定，短句更稳；「自动」会按下方候选语言挑选',
         langSectionTitle: '对话栏里可供选择的语言',
-        langSectionHint: '勾选的语言会出现在输入框旁边的下拉里；「自动」始终保留。识别语言始终自动判定。',
+        langSectionHint: '勾选的语言会出现在输入框旁边的下拉里，也作为识别的候选顺序；识别语言以上面的设置为准。',
         showAllVoices: '显示全部音色（高级）',
         voicePick: '具体音色',
         correctLabel: '识别结果自动纠错（只改错字，数字句跳过）',
@@ -144,6 +147,7 @@ window.__ModuleLoader__.load({
         noteNotHeard: "Didn't catch that — please say it again",
         noteCorrected: 'Corrected · sending in 2s',
         noteInputUnavailable: 'Input box unavailable',
+        noteHostIncompat: 'Host version incompatible or plugin not loaded — try restarting DSH',
         noteSttFailed: 'Transcription failed: ${err}',
         noteMicFailed: 'Microphone unavailable: ${err}',
         noteWuCheckFailed: 'Whisper check failed: ${err}',
@@ -181,8 +185,10 @@ window.__ModuleLoader__.load({
         wuAutoLabel: 'Auto-check for local Whisper updates',
         interval: 'Interval',
         everyNHours: 'Every ${n}h',
+        asrLangTitle: 'Recognition language',
+        asrLangHint: 'Pinning a language disables auto-detection — steadier for short replies. Auto picks from the candidates below.',
         langSectionTitle: 'Languages offered in the composer',
-        langSectionHint: 'Checked languages appear in the dropdown next to the input; “Auto” is always kept. The recognition language is always detected automatically.',
+        langSectionHint: 'Checked languages appear in the dropdown next to the input and order the recognition candidates; the recognition language follows the setting above.',
         showAllVoices: 'Show all voices (advanced)',
         voicePick: 'Voice',
         correctLabel: 'Auto-correct transcriptions (typos only, numeric sentences skipped)',
@@ -224,7 +230,8 @@ window.__ModuleLoader__.load({
       set(k, v) { try { localStorage.setItem(k, v); } catch {} },
     };
 
-    const DEFAULT_LANGS = ['zh', 'en', 'ja'];
+    // 下拉与识别候选的默认集合：控制在 6 个，避免菜单过长与候选互相抢判
+    const DEFAULT_LANGS = ['zh', 'en', 'ja', 'ko', 'es', 'fr'];
     const getLangs = () => {
       try {
         const a = JSON.parse(store.get('vt-langs', '') || 'null');
@@ -232,6 +239,9 @@ window.__ModuleLoader__.load({
       } catch { return DEFAULT_LANGS.slice(); }
     };
     const setLangs = (arr) => store.set('vt-langs', JSON.stringify(arr));
+    // 识别语言：auto 或某个语种码；固定后桥不再做语言检测与救援
+    const getAsrLang = () => store.get('vt-asr-lang', 'auto');
+    const setAsrLang = (v) => store.set('vt-asr-lang', v);
 
     const DEFAULT_VOICE = {
       zh: 'zh-CN-XiaoxiaoNeural',
@@ -244,6 +254,14 @@ window.__ModuleLoader__.load({
       it: 'it-IT-ElsaNeural',
       pt: 'pt-BR-FranciscaNeural',
       ru: 'ru-RU-SvetlanaNeural',
+      ar: 'ar-EG-SalmaNeural',
+      hi: 'hi-IN-SwaraNeural',
+      th: 'th-TH-PremwadeeNeural',
+      vi: 'vi-VN-HoaiMyNeural',
+      tr: 'tr-TR-EmelNeural',
+      nl: 'nl-NL-ColetteNeural',
+      pl: 'pl-PL-ZofiaNeural',
+      sv: 'sv-SE-SofieNeural',
     };
 
     // 自定义下拉：按窗口空间决定向上还是向下弹（原生 select 做不到）
@@ -308,6 +326,9 @@ window.__ModuleLoader__.load({
       audios: [],
       props: null,
       busy: false,
+      awaitingReplyAt: 0,   // 已发送、等助手回复：这期间不判空闲
+      utter: null,           // 浏览器原生朗读对象，挂住防 GC
+      utterGuard: null,      // 朗读兜底定时器，防状态卡死
     };
 
     const emit = () => { for (const f of E.listeners) { try { f(); } catch {} } };
@@ -365,7 +386,7 @@ window.__ModuleLoader__.load({
     const checkWhisperNow = async (btn) => {
       if (btn) { btn.disabled = true; btn.textContent = t('checking'); }
       try {
-        const r = await fetch('/voice-tutor/whisper-update/check', { method: 'POST' });
+        const r = await fetch('/voice-tutor/whisper-update/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
         if (d.ok) wuStatus = d;
@@ -392,7 +413,7 @@ window.__ModuleLoader__.load({
       }
       try {
         // 二次确认 token：每次 apply 前现取一个（90 秒内有效、只能用一次）
-        const tk = await fetch('/voice-tutor/whisper-update', { cache: 'no-store' })
+        const tk = await fetch('/voice-tutor/whisper-update?issueToken=1&target=' + encodeURIComponent(target), { cache: 'no-store' })
           .then((r) => r.json()).catch(() => ({}));
         const resp = await fetch('/voice-tutor/whisper-update/apply', {
           method: 'POST',
@@ -571,6 +592,7 @@ window.__ModuleLoader__.load({
         if (!E.dwell) return;
         E.dwell = null;
         note('');
+        E.awaitingReplyAt = Date.now();
         try { if (ia && ia.submit) ia.submit(); } catch {}
       }, 2000);
       E.dwell = { text, timer, onInteract };
@@ -646,7 +668,11 @@ window.__ModuleLoader__.load({
         const r = await fetch('/voice-tutor/stt', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ v: 3, audio: b64, sessionId: (E.props || {}).sessionId, lang: E.voice, langs: getLangs() }),
+          body: JSON.stringify({
+            v: 3, audio: b64, sessionId: (E.props || {}).sessionId, lang: E.voice,
+            langs: getLangs(), asrLang: getAsrLang(),
+            uiLang: String(document.documentElement.getAttribute('lang') || '').split('-')[0].toLowerCase(),
+          }),
         });
         const d = await r.json();
         if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
@@ -696,7 +722,8 @@ window.__ModuleLoader__.load({
             if (!E.rec) { beginClip(); E.lastActive = Date.now(); }
           } else if (E.rec && !E.silence) {
             E.silence = setTimeout(() => { E.silence = null; endClip(); }, SILENCE_MS);
-          } else if (!E.rec && E.lastActive && Date.now() - E.lastActive > IDLE_MS) {
+          } else if (!E.rec && E.lastActive && Date.now() - E.lastActive > IDLE_MS
+            && !(E.awaitingReplyAt && Date.now() - E.awaitingReplyAt < 45000)) {
             stop();   // 20 秒没说话：自动退出语音对话
           }
         } else if (E.state === 'speaking') {
@@ -713,7 +740,11 @@ window.__ModuleLoader__.load({
               E.loudMs = (E.loudMs || 0) + 16;
               if (E.loudMs >= BARGE_HOLD_MS) {
                 try { if (E.audio) E.audio.pause(); } catch {}
-                E.audio = null; E.loudMs = 0;
+                // 浏览器原生朗读也要一起停：否则它继续外放，会被麦克风录进去
+                clearTimeout(E.utterGuard); E.utterGuard = null;
+                E.audio = null; E.utter = null;
+                try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch {}
+                E.loudMs = 0;
                 go('listening');
                 beginClip();
               }
@@ -734,6 +765,42 @@ window.__ModuleLoader__.load({
         if (r.status !== 200) return;
         const d = await r.json();
         E.lastId = d.id;
+        if (!d.audio && d.fallbackText) {
+          E.awaitingReplyAt = 0;
+          if (typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined') {
+            try { speechSynthesis.cancel(); } catch {}
+            try {
+              const text = String(d.fallbackText);
+              const u = new SpeechSynthesisUtterance(text);
+              const langMap = { zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ko: 'ko-KR', es: 'es-ES', fr: 'fr-FR', de: 'de-DE', ru: 'ru-RU', pt: 'pt-BR', it: 'it-IT' };
+              if (d.lang && d.lang !== 'auto') u.lang = langMap[d.lang] || d.lang;
+              clearTimeout(E.utterGuard);
+              E.utter = u;   // 挂到 E 上：Chromium 会回收局部 utterance，onend 就不触发了
+              E.playT = Date.now(); E.baseSum = 0; E.baseN = 0; E.loudMs = 0; E.maxLevel = 0;
+              const guard = setTimeout(() => {
+                if (E.utter !== u) return;
+                E.utter = null; E.utterGuard = null;
+                if (E.state === 'speaking') go('listening');
+              }, Math.max(8000, text.length * 450));
+              E.utterGuard = guard;
+              u.onend = u.onerror = () => {
+                clearTimeout(guard);
+                if (E.utter !== u) return;   // 已被打断 / stop() / 新一轮接管，不能误切新一轮的 speaking
+                E.utter = null; E.utterGuard = null;
+                if (E.state === 'speaking') go('listening');
+              };
+              go('speaking');
+              speechSynthesis.speak(u);
+            } catch {
+              clearTimeout(E.utterGuard);
+              E.utterGuard = null; E.utter = null;
+              if (E.state === 'speaking') go('listening');
+            }
+          }
+          return;   // 没有音频就结束本轮，别穿透到下面的 new Audio(undefined)
+        }
+        if (!d.audio) return;
+        E.awaitingReplyAt = 0;
         // 新音频开始前，先把所有可能还在响的旧音频彻底停掉
         for (const a of (E.audios || [])) { try { a.pause(); a.currentTime = 0; } catch {} }
         E.audios = [];
@@ -801,12 +868,15 @@ window.__ModuleLoader__.load({
       try { if (E.stream) E.stream.getTracks().forEach((t) => t.stop()); } catch {}
       try { if (E.ctx) E.ctx.close(); } catch {}
       try { if (E.audio) E.audio.pause(); } catch {}
+      try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch {}
+      E.awaitingReplyAt = 0;
       for (const a of (E.audios || [])) { try { a.pause(); } catch {} }
       E.audios = [];
       clearTimeout(E.silence); clearTimeout(E.wait);
       clearInterval(E.poll); clearInterval(E.hb);
       cancelAnimationFrame(E.raf);
       E.silence = E.poll = E.hb = E.raf = null; E.audio = null;
+      clearTimeout(E.utterGuard); E.utterGuard = null; E.utter = null;
       E.stream = E.ctx = E.analyser = E.buf = null;
       E.level = 0;
       go('off');
@@ -832,6 +902,9 @@ window.__ModuleLoader__.load({
         E.listeners.add(f);
         ensureVoices();
         loadWu();
+        fetch('/voice-tutor/config', { cache: 'no-store' })
+          .then((r) => { if (!r.ok) note(t('noteHostIncompat')); })
+          .catch(() => note(t('noteHostIncompat')));
         const wuT = setInterval(() => loadWu(), 60000);
         return () => { E.listeners.delete(f); clearInterval(wuT); };
       }, []);
@@ -973,7 +1046,10 @@ window.__ModuleLoader__.load({
         const placeholder = e.clearKey ? t('keyWillClear') : (e.keySet ? t('keySaved') : 'API Key');
         return h('input', {
           style: inp, placeholder, type: 'password', value: e.key || '',
-          onChange: (ev) => set(g, 'key', ev.target.value),
+          onChange: (ev) => setCfg({
+            ...cfg,
+            [g]: { ...(cfg[g] || {}), key: ev.target.value, clearKey: false },
+          }),
         });
       };
       const keyClearBtn = (g) => {
@@ -1070,7 +1146,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setMsg(t('checking'));
         try {
-          const d = await getJson('/voice-tutor/whisper-update/check', { method: 'POST' });
+          const d = await getJson('/voice-tutor/whisper-update/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
           setSt(d);
           setMsg(t('checkDone'));
         } catch (e) {
@@ -1107,7 +1183,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         try {
           // 二次确认 token：现取一个再提交（90 秒内有效、只能用一次）
-          const tk = await getJson('/voice-tutor/whisper-update', { cache: 'no-store' }).catch(() => ({}));
+          const tk = await getJson('/voice-tutor/whisper-update?issueToken=1&target=' + encodeURIComponent(target), { cache: 'no-store' }).catch(() => ({}));
           await getJson('/voice-tutor/whisper-update/apply', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ target, confirm: true, token: (tk && tk.applyToken) || '' }),
@@ -1219,11 +1295,30 @@ window.__ModuleLoader__.load({
       const chosen = getLangs();
       const toggleLang = (code) => {
         const next = chosen.includes(code) ? chosen.filter((x) => x !== code) : chosen.concat([code]);
-        setLangs(next.length ? next : ['zh']);
+        const finalLangs = next.length ? next : ['zh'];
+        setLangs(finalLangs);
+        // keep the pin consistent: an unselected language cannot stay pinned
+        if (getAsrLang() !== 'auto' && !finalLangs.includes(getAsrLang())) setAsrLang('auto');
+        const curLang = E.voice === 'auto' || E.voice === 'ext' ? E.voice : String(E.voice).split('-')[0];
+        if (curLang !== 'auto' && curLang !== 'ext' && !finalLangs.includes(curLang)) setVoice('auto');
         emit();
       };
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, padding: '4px 2px', maxWidth: 620 } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('div', { style: { fontSize: 13, opacity: .85 } }, t('asrLangTitle')),
+          h('div', { style: { fontSize: 12, opacity: .5 } }, t('asrLangHint')),
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+            [{ id: 'auto', label: t('auto') }]
+              .concat(chosen.map((c) => ({ id: c, label: LANG_LABEL[c] || c.toUpperCase() })))
+              .map((it) => h('label', {
+                key: it.id, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' },
+              },
+                h('input', {
+                  type: 'radio', name: 'vt-asr-lang', checked: getAsrLang() === it.id,
+                  onChange: () => { setAsrLang(it.id); emit(); },
+                }),
+                h('span', null, it.label))))),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
           h('div', { style: { fontSize: 13, opacity: .85 } }, t('langSectionTitle')),
           h('div', { style: { fontSize: 12, opacity: .5 } }, t('langSectionHint')),

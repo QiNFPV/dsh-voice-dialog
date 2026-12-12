@@ -48,7 +48,7 @@ assistant's reply is spoken back. Start talking while it is speaking and it stop
 
 ### From the release package
 
-1. Download `dsh-voice-dialog-0.1.4.tgz` from
+1. Download `dsh-voice-dialog-0.1.5.tgz` from
    [Releases](https://github.com/QiNFPV/dsh-voice-dialog/releases).
 2. Put the file somewhere permanent (not `/tmp` or `%TEMP%`), then install it with the DSH plugin
    manager (`Settings → Plugins → Install from file`).
@@ -57,7 +57,7 @@ assistant's reply is spoken back. Start talking while it is speaking and it stop
 Command line equivalent:
 
 ```bash
-dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.4.tgz
+dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 ```
 
 Then add `dsh-voice-dialog` to `dsh.profile.bundles` in the profile and restart DSH.
@@ -184,6 +184,14 @@ Logs: `~/.dsh/voice-tutor.log` (rotated to `.log.1` at 2 MB). The last input mod
 [`docs/detailed-guide.en.md`](docs/detailed-guide.en.md).
 
 ## Changelog
+
+### 0.1.5
+
+- **More languages, with guards against misrecognition.** The language menu now defaults to Chinese / English / Japanese / Korean / Spanish / French (six instead of three), and the built-in voice list grew to 18 languages. Recognition candidates are capped at four and ordered pin → UI language → your selection; the bridge only rescues a result when the script clearly disagrees (Latin output for Chinese audio, or Japanese without kana for Chinese), and never lets two Latin languages trade places.
+- **New setting: recognition language.** Pin it to one language and the bridge stops detecting altogether — the most reliable way to keep short replies (`嗯`, `对`, `好的`) in the right language. Auto remains the default.
+- **Read-aloud survives an Edge outage.** A failing Edge endpoint trips a five-minute breaker, and the reply falls back to the browser's own `speechSynthesis` instead of going silent.
+- **Fixes from the Antigravity review:** multi-slot single-use update tokens (status polling no longer invalidates them), API keys dropped when the endpoint host changes and never clobbered by a stale "clear" flag, atomic config writes with `0600`, a clear 503 when no recognition service exists, `Sec-Fetch-Site` / `Content-Type` checks on the host routes, and the long-reply idle-exit bug. The unused `/voice-tutor/open` route was removed.
+- CI (syntax, unit tests, package dry-run, tag/version match) ships in the repository.
 
 ### 0.1.4
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-voice-dialog",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Continuous voice conversation for DeepSeek Harness: one mic toggle, automatic sentence splitting, a 2-second confirm window before sending, spoken replies with barge-in.",
   "type": "module",
   "icon": "icon.svg",
@@ -37,6 +37,7 @@
     "tts.mjs",
     "whisper-update.mjs",
     "stutter.mjs",
+    "lang.mjs",
     "cordis.patch.yml",
     "locale",
     "README.md",

@@ -44,7 +44,7 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 ### 用发布包安装
 
 1. 从 [Releases](https://github.com/QiNFPV/dsh-voice-dialog/releases) 下载
-   `dsh-voice-dialog-0.1.4.tgz`。
+   `dsh-voice-dialog-0.1.5.tgz`。
 2. 把文件放到一个固定位置（不要放 `/tmp` 或 `%TEMP%`），然后用 DSH 的插件管理器安装
    （设置 → 插件 → 从文件安装）。
 3. 确认 profile 的 bundle 列表里有 `dsh-voice-dialog`，然后完全退出 DSH 再打开。
@@ -52,7 +52,7 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 等价的命令行方式：
 
 ```bash
-dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.4.tgz
+dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 ```
 
 然后把 `dsh-voice-dialog` 加入 profile 的 `dsh.profile.bundles`，重启 DSH。
@@ -163,6 +163,14 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.4.tgz
 [`docs/详细说明.md`](docs/详细说明.md)。
 
 ## 更新记录
+
+### 0.1.5
+
+- **语言更多，但不更容易误判。** 语言菜单默认从 3 种扩到 6 种（中文 / English / 日本語 / 한국어 / Español / Français），内置音色扩到 18 种语言。识别候选硬性截断为 4 个，顺序是「固定语言 → 界面语言 → 你勾选的语种」；桥只在脚本明显不符时改判（中文被解成拉丁字母、或日语结果没有假名），拉丁语之间不再互相抢。
+- **新增「识别语言」设置。** 固定成某一种语言后，桥完全停止语言检测——这是让 `嗯` / `对` / `好的` 这类短句稳定正确的可靠办法。默认仍是「自动」。
+- **朗读不再因为 Edge 端点抽风而哑火。** 连续失败会熔断 5 分钟，并回落到浏览器自带的 `speechSynthesis`。
+- **Antigravity 复核出的问题一并修掉：** 更新 token 改多槽按需签发（状态轮询不再把它顶掉）、更换接口域名时丢弃旧 API Key 且「清除」标记不再吞掉新 Key、配置改原子写并设 `0600`、没有可用识别服务时明确返回 503、路由补 `Sec-Fetch-Site` / `Content-Type` 校验、长回复不再被空闲逻辑掐断；删除了没用的 `/voice-tutor/open` 路由。
+- 仓库内置 CI（语法、单测、打包干跑、tag 与版本号一致）。
 
 ### 0.1.4
 

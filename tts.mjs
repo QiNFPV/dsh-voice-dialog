@@ -6,7 +6,7 @@ import WS from 'ws';
 const TRUSTED_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 const WS_BASE = 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1';
 const OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
-const GEC_VERSION = '2-143.0.3650.96';
+const GEC_VERSION = process.env.VOICE_TUTOR_EDGE_GEC_VERSION || '2-143.0.3650.96';
 const HEADERS = {
   Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0',
@@ -44,6 +44,14 @@ export const VOICES = [
   { lang: 'it', id: 'it-IT-ElsaNeural', name: 'Elsa（女）' },
   { lang: 'pt', id: 'pt-BR-FranciscaNeural', name: 'Francisca（女）' },
   { lang: 'ru', id: 'ru-RU-SvetlanaNeural', name: 'Svetlana（女）' },
+  { lang: 'ar', id: 'ar-EG-SalmaNeural', name: 'Salma（女）' },
+  { lang: 'hi', id: 'hi-IN-SwaraNeural', name: 'Swara（女）' },
+  { lang: 'th', id: 'th-TH-PremwadeeNeural', name: 'Premwadee（女）' },
+  { lang: 'vi', id: 'vi-VN-HoaiMyNeural', name: 'HoaiMy（女）' },
+  { lang: 'tr', id: 'tr-TR-EmelNeural', name: 'Emel（女）' },
+  { lang: 'nl', id: 'nl-NL-ColetteNeural', name: 'Colette（女）' },
+  { lang: 'pl', id: 'pl-PL-ZofiaNeural', name: 'Zofia（女）' },
+  { lang: 'sv', id: 'sv-SE-SofieNeural', name: 'Sofie（女）' },
 ];
 
 export function catalog() {
@@ -167,6 +175,7 @@ function parseAudioFrame(buf) {
 }
 
 export async function synthesize(text, voice, opts = {}) {
+  if (Date.now() < cooldownUntil) throw new Error('edge tts cooling down');
   const clean = sanitize(text);
   if (!clean) throw new Error('empty text');
   const id = pickVoice(clean, voice);
@@ -178,11 +187,24 @@ export async function synthesize(text, voice, opts = {}) {
   const socket = new WS(url, { headers: HEADERS });
 
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('edge tts connect timeout')), 10000);
+    const timer = setTimeout(() => {
+      try { socket.terminate(); } catch { /* ignore */ }
+      failStreak += 1;
+      if (failStreak >= 3) trip('connect timeout');
+      reject(new Error('edge tts connect timeout'));
+    }, 10000);
     socket.once('open', () => { clearTimeout(timer); resolve(); });
-    socket.once('error', (e) => { clearTimeout(timer); reject(e); });
+    socket.once('error', (e) => {
+      clearTimeout(timer);
+      failStreak += 1;
+      if (failStreak >= 3) trip('socket error');
+      reject(e);
+    });
     socket.once('unexpected-response', (_req, res) => {
       clearTimeout(timer);
+      try { socket.terminate(); } catch { /* ignore */ }
+      failStreak += 1;
+      if (res.statusCode === 401 || res.statusCode === 403 || failStreak >= 3) trip('handshake ' + res.statusCode);
       reject(new Error('edge tts handshake ' + res.statusCode));
     });
   });
@@ -238,7 +260,19 @@ socket.on('message', (data, isBinary) => {
   await finished;
   const buf = Buffer.concat(chunks);
   if (!buf.length) throw new Error('empty audio');
+  failStreak = 0;
   return { buf, voice: id };
 }
 
-export async function available() { return true; }
+// 端点不可用时熔断一段时间，避免每轮都白等 10 秒超时
+const COOLDOWN_MS = Math.max(0, Number(process.env.VOICE_TUTOR_EDGE_COOLDOWN_MIN || 5)) * 60_000;
+let cooldownUntil = 0;
+let failStreak = 0;
+const trip = (why) => {
+  if (COOLDOWN_MS > 0) cooldownUntil = Date.now() + COOLDOWN_MS;
+  try { console.warn('[voice-tutor] edge tts cooldown:', why); } catch { /* ignore */ }
+};
+export function health() {
+  return { ok: Date.now() >= cooldownUntil, cooldownUntil, failStreak, cooldownMinutes: COOLDOWN_MS / 60000 };
+}
+export async function available() { return Date.now() >= cooldownUntil; }

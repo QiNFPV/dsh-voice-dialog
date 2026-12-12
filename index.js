@@ -4,7 +4,7 @@
 //  - GET  /voice-tutor/audio    前端轮询取待播音频（拿到即清空）
 import { promises as fs } from 'node:fs';
 import { existsSync, statSync, renameSync } from 'node:fs';
-import { synthesize as ttsLocal, catalog as ttsCatalog, available as ttsAvailable } from './tts.mjs';
+import { synthesize as ttsLocal, catalog as ttsCatalog, available as ttsAvailable, sanitize as ttsSanitize } from './tts.mjs';
 import { collapseStutter } from './stutter.mjs';
 import {
   checkWhisperUpdates, applyFasterWhisperUpdate, applyModelUpdate,
@@ -95,30 +95,42 @@ function publicConfig(c) {
   };
 }
 
-// 合并外接接口设置：没传 key 就保留原值，clearKey 才清空
+// 合并外接接口设置：新 key > clearKey > 保留；但 url 的 origin 变了就必须丢掉旧 key，
+// 否则用户把地址从 A 服务改成 B 服务（或改成明文 http）时，A 的密钥会被发给 B。
+const originOf = (u) => { try { return u ? new URL(String(u)).origin : ''; } catch { return ''; } };
 const mergeEndpoint = (next, prev) => {
+  if (!next) return { ...prev };
   const out = { ...prev };
   for (const k of ['url', 'model', 'voice']) {
-    if (next && next[k] !== undefined) out[k] = String(next[k] || '').trim();
+    if (next[k] !== undefined) out[k] = String(next[k] || '').trim();
   }
-  if (next && next.clearKey) out.key = '';
-  else if (next && typeof next.key === 'string' && next.key.trim()) out.key = next.key.trim();
+  const newKey = typeof next.key === 'string' ? next.key.trim() : '';
+  const urlChanged = originOf(out.url) !== originOf(prev.url);
+  if (newKey) out.key = newKey;
+  else if (next.clearKey || urlChanged) out.key = '';
   return out;
 };
 const isHttpUrl = (u) => !u || /^https?:\/\//i.test(String(u));
 
-// 更新动作的二次确认：GET 时发一个短时 token，apply 必须带上（且只能用一次）
-let applyToken = '';
-let applyTokenAt = 0;
-const issueApplyToken = () => {
-  applyToken = randomUUID().replace(/-/g, '');
-  applyTokenAt = Date.now();
-  return applyToken;
+// 更新动作的二次确认：按需签发、多槽、90 秒、单次、绑定 target。
+// 状态轮询（1.5s/4s/60s）只读状态，不签发 token，避免把刚取到的票顶掉。
+const APPLY_TOKEN_TTL = 90000;
+const APPLY_TOKEN_MAX = 8;
+const applyTokens = new Map();   // token -> { exp, target }
+const issueApplyToken = (target = '') => {
+  const now = Date.now();
+  for (const [k, v] of applyTokens) if (v.exp <= now) applyTokens.delete(k);
+  while (applyTokens.size >= APPLY_TOKEN_MAX) applyTokens.delete(applyTokens.keys().next().value);
+  const tk = randomUUID().replace(/-/g, '');
+  applyTokens.set(tk, { exp: now + APPLY_TOKEN_TTL, target });
+  return tk;
 };
-const takeApplyToken = (t) => {
-  const ok = !!t && t === applyToken && Date.now() - applyTokenAt < 90000;
-  if (ok) { applyToken = ''; applyTokenAt = 0; }
-  return ok;
+const takeApplyToken = (t, target = '') => {
+  const rec = t ? applyTokens.get(t) : undefined;
+  if (!rec) return false;
+  applyTokens.delete(t);
+  if (rec.exp <= Date.now()) return false;
+  return !rec.target || rec.target === target;
 };
 const log = (...args) => {
   const line = new Date().toISOString() + ' ' + args.map(String).join(' ') + '\n';
@@ -140,15 +152,21 @@ async function loadConfig() {
     config.whisperUpdate = { ...defaultConfig().whisperUpdate, ...(j.whisperUpdate || {}) };
   } catch { /* 没配置文件就用默认 */ }
 }
-// 串行写配置，避免「检查结果」和「设置页保存」同时写导致互相覆盖
+// 串行写配置，避免「检查结果」和「设置页保存」同时写导致互相覆盖。
+// 先写临时文件再 rename：崩溃/断电不会留下半截 JSON；权限收到 0600。
 let saveChain = Promise.resolve();
 const saveConfig = () => {
   saveChain = saveChain.then(async () => {
     await fs.mkdir(path.dirname(CONFIG_FILE), { recursive: true }).catch(() => {});
-    await fs.writeFile(CONFIG_FILE, JSON.stringify(config, null, 2));
+    const tmp = `${CONFIG_FILE}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });
+    await fs.rename(tmp, CONFIG_FILE);
   }).catch((e) => log('config-save-fail', String(e && e.message || e)));
   return saveChain;
 };
+
+// 首次读取配置的 promise：路由在读写配置前等它，避免读到默认值再覆盖用户设置
+let configReady = Promise.resolve();
 
 // 外接 ASR：OpenAI 兼容 /v1/audio/transcriptions（multipart）
 async function transcribeExternal(wav) {
@@ -361,7 +379,10 @@ function dominantLang(t) {
   return 'auto';
 }
 
-export const inject = ['webServer', 'llm', 'connection'];
+export { orderCandidates } from './lang.mjs';
+import { orderCandidates } from './lang.mjs';
+
+export const inject = ['webServer', 'connection'];
 
 export function apply(ctx) {
   const web = ctx.get('webServer');
@@ -607,7 +628,11 @@ export function apply(ctx) {
           pending = { id: seq, buf };
           log('synth-ok', 'bytes=', buf.length, 'id=', seq);
         } catch (e) {
-          log('synth-fail', String(e && e.message || e));
+          // Edge 端点不可用时别哑火：把文本交给浏览器原生 speechSynthesis 念
+          log('synth-fallback-browser', String(e && e.message || e));
+          voicedAt = 0;
+          seq += 1;
+          pending = { id: seq, fallbackText: ttsSanitize(text), lang: dominantLang(text) };
         }
       });
     } catch (e) {
@@ -634,6 +659,21 @@ export function apply(ctx) {
       return;
     }
 
+    // 纵深防御：浏览器跨站子资源请求可以不带 Origin，但会带 Sec-Fetch-Site。
+    const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (sfs && sfs !== 'same-origin' && sfs !== 'none') {
+      log('route-rejected-sfs', sfs, req.method, req.url);
+      res.statusCode = 403;
+      res.end();
+      return;
+    }
+    if (req.method === 'POST') {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.startsWith('application/json')) {
+        return json(res, 415, { error: 'Content-Type must be application/json' });
+      }
+    }
+
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const p = url.pathname;
 
@@ -651,8 +691,15 @@ export function apply(ctx) {
           return json(res, 409, { error: 'legacy-client', text: '' });
         }
         const b64 = String(body.audio || '').replace(/^data:[^,]*,/, '');
-        // 客户端勾选的语种：短句自动识别跑偏时，用它做候选对照
-        const candLangs = Array.isArray(body.langs) ? body.langs.filter((x) => typeof x === 'string').slice(0, 6) : [];
+        // 识别语言：客户端固定（pin）优先；没固定就 auto，只把候选传给桥做对照
+        const pinLang = String(body.asrLang || '').trim().toLowerCase();
+        const sttLang = pinLang && pinLang !== 'auto' ? pinLang : 'auto';
+        if (sttLang !== 'auto') log('stt-pin', sttLang);
+        const candLangs = orderCandidates({
+          pin: sttLang,
+          uiLang: body.uiLang,
+          enabled: Array.isArray(body.langs) ? body.langs.filter((x) => typeof x === 'string') : [],
+        });
         if (!b64) return json(res, 400, { error: 'missing audio' });
         if (body.sessionId) {
           armedSession = String(body.sessionId);
@@ -672,9 +719,7 @@ export function apply(ctx) {
           wav = wrapWav(await fs.readFile(pcmPath));
         }
         const t0 = Date.now();
-        // 识别一律自动判定语言；下拉里选的音色只用于朗读。
-        // （之前按所选音色强制识别语言，选日语后说中文会被硬解成日语）
-        const sttLang = 'auto';
+        // 识别语言已在上方决定（pin 或 auto）；下拉里选的音色只用于朗读。
         let spec;
         let langUsed = 'auto';
         let text = '';
@@ -698,6 +743,11 @@ export function apply(ctx) {
           }
         }
         if (!text) {
+          if (!speech || typeof speech.resolve !== 'function' || typeof speech.transcribe !== 'function') {
+            return json(res, 503, {
+              error: '未检测到可用语音识别服务（本机 Whisper 未启动，宿主也没有 speechToText）',
+            });
+          }
           if (sttLang !== 'auto') {
             try {
               spec = speech.resolve({ audio: wav, language: sttLang });
@@ -767,6 +817,7 @@ export function apply(ctx) {
     }
 
     if (p === '/voice-tutor/config') {
+      await configReady.catch(() => {});
       if (req.method === 'GET') return json(res, 200, publicConfig(config));
       if (req.method === 'POST') {
         try {
@@ -803,7 +854,14 @@ export function apply(ctx) {
 
     if (p === '/voice-tutor/whisper-update') {
       if (req.method !== 'GET') return json(res, 405, { error: 'GET only' });
-      return json(res, 200, { ok: true, ...whisperStatus(), applyToken: issueApplyToken() });
+      // 只有显式要票时才签发；轮询保持纯只读，避免把刚取到的票顶掉
+      const wantToken = url.searchParams.get('issueToken') === '1';
+      const tkTarget = String(url.searchParams.get('target') || '');
+      return json(res, 200, {
+        ok: true,
+        ...whisperStatus(),
+        ...(wantToken ? { applyToken: issueApplyToken(tkTarget) } : {}),
+      });
     }
 
     if (p === '/voice-tutor/whisper-update/check') {
@@ -816,45 +874,17 @@ export function apply(ctx) {
       if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
       try {
         const b = JSON.parse((await readBody(req, 65536)).toString('utf8') || '{}');
-        if (b.confirm !== true || !takeApplyToken(String(b.token || ''))) {
-          return json(res, 400, { error: '需要二次确认（重新打开面板获取 token）' });
-        }
         const target = String(b.target || '');
         if (target !== 'fastwhisper' && target !== 'model') {
           return json(res, 400, { error: 'target 只能是 fastwhisper 或 model' });
+        }
+        if (b.confirm !== true || !takeApplyToken(String(b.token || ''), target)) {
+          return json(res, 400, { error: '需要二次确认（重新打开面板获取 token）' });
         }
         const job = startWhisperApply(target);
         return json(res, 200, { ok: true, job });
       } catch (e) {
         return json(res, 400, { error: String(e && e.message || e) });
-      }
-    }
-
-    if (p === '/voice-tutor/open') {
-      try {
-        const b = JSON.parse((await readBody(req, 8192)).toString('utf8') || '{}');
-        const url = String(b.url || '');
-        if (!/^https?:\/\//i.test(url)) return json(res, 400, { error: 'only http(s)' });
-        const { spawn } = await import('node:child_process');
-        if (process.platform === 'win32') {
-          // 指定用 Chrome 打开；找不到才退回系统默认浏览器
-          const chrome = [
-            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-            path.join(HOME, 'AppData', 'Local', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          ].find((p2) => existsSync(p2));
-          if (chrome) spawn(chrome, [url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-          else spawn('cmd', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsVerbatimArguments: true, windowsHide: true }).unref();
-          log('open-url', (chrome ? 'chrome ' : 'default ') + url.slice(0, 60));
-        } else if (process.platform === 'darwin') {
-          spawn('open', ['-a', 'Google Chrome', url], { detached: true, stdio: 'ignore' }).unref();
-        } else {
-          spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
-        }
-        return json(res, 200, { ok: true });
-      } catch (e) {
-        return json(res, 500, { error: String(e && e.message || e) });
       }
     }
 
@@ -902,6 +932,9 @@ export function apply(ctx) {
       }
       const item = pending;
       pending = null;
+      if (!item.buf) {
+        return json(res, 200, { id: item.id, fallbackText: item.fallbackText || '', lang: item.lang || 'auto' });
+      }
       return json(res, 200, { id: item.id, mime: 'audio/mpeg', audio: item.buf.toString('base64') });
     }
 
@@ -911,7 +944,8 @@ export function apply(ctx) {
   ctx.effect(() => web.register({ kind: 'prefix', path: '/voice-tutor', handler }), 'voice-tutor: routes');
 
   // 启动后延迟几十秒做首次检查（不阻塞 apply / 语音主流程），之后按间隔定时检查
-  loadConfig().then(() => scheduleWhisperWatch(40000)).catch(() => scheduleWhisperWatch(40000));
+  configReady = loadConfig();
+  configReady.then(() => scheduleWhisperWatch(40000)).catch(() => scheduleWhisperWatch(40000));
   ctx.effect(() => () => {
     if (wuTimer) clearTimeout(wuTimer);
     wuTimer = null;
