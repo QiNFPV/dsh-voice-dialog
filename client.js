@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    const PKG_NAME = 'dsh-voice-dialog';   // bundle 包名：plugins.bundle.config 槽位按它取 key
 
     const SILENCE_MS = 1200;     // 停顿多久算说完
     const MIN_SPEECH_MS = 400;   // 太短的片段丢掉
@@ -52,7 +53,7 @@ window.__ModuleLoader__.load({
         labelSpeaking: '朗读中…',
         labelOn: '语音对话中',
         labelOff: '语音对话',
-        titleLang: '朗读语言（在 设置 → 插件 → 语音对话 里增减）',
+        titleLang: '朗读语言（在 设置 → 语音对话 里增减）',
         titleStart: '进入语音对话（连续对话）',
         titleStop: '退出语音对话',
         titleWuBadge: '本地 Whisper / 模型有新版，点击查看并更新',
@@ -135,7 +136,7 @@ window.__ModuleLoader__.load({
         labelSpeaking: 'Speaking…',
         labelOn: 'Voice chat on',
         labelOff: 'Voice chat',
-        titleLang: 'Speech language (edit in Settings → Plugins → Voice chat)',
+        titleLang: 'Speech language (edit in Settings → Voice Dialog)',
         titleStart: 'Start continuous voice chat',
         titleStop: 'Stop voice chat',
         titleWuBadge: 'Whisper / model update available — click to review',
@@ -635,7 +636,9 @@ window.__ModuleLoader__.load({
 
     const blobToWav = async (blob) => {
       const ab = await blob.arrayBuffer();
+      const own = !E.ctx;
       const ctx = E.ctx || new (window.AudioContext || window.webkitAudioContext)();
+      try {
       const audio = await ctx.decodeAudioData(ab.slice(0));
       const ch = audio.getChannelData(0);
       const mono = audio.numberOfChannels > 1
@@ -647,6 +650,9 @@ window.__ModuleLoader__.load({
           })()
         : ch;
       return encodeWav(resampleTo16k(mono, audio.sampleRate), 16000);
+      } finally {
+        if (own) { try { await ctx.close(); } catch {} }   // 临时上下文要释放，别攒音频句柄
+      }
     };
 
     const bytesToBase64 = (bytes) => {
@@ -811,6 +817,7 @@ window.__ModuleLoader__.load({
         E.playT = Date.now(); E.baseSum = 0; E.baseN = 0; E.loudMs = 0; E.maxLevel = 0;
         go('speaking');
         el.onended = el.onerror = () => {
+          if (E.audio !== el) return;   // 旧音频的回调不能动新一轮的播放状态
           try { el.pause(); } catch {}
           E.audio = null;
           fetch('/voice-tutor/debug', {
@@ -824,7 +831,7 @@ window.__ModuleLoader__.load({
           }).catch(() => {});
           if (E.state === 'speaking') go('listening');
         };
-        try { await el.play(); } catch { E.audio = null; go('listening'); }
+        try { await el.play(); } catch { if (E.audio === el) { E.audio = null; if (E.state === 'speaking') go('listening'); } }
       } catch { /* 下次再试 */ }
     };
 
@@ -1116,14 +1123,23 @@ window.__ModuleLoader__.load({
           const w = c.whisperUpdate || {};
           setCfg({ enabled: w.enabled !== false, intervalHours: Number(w.intervalHours) || 24 });
           setSt(s);
+          return !!((s && s.job && !s.job.done) || (s && s.checking));
         } catch {
           setSt(null);   // 宿主侧路由需要重启 DSH 后才存在
+          return false;
         }
       };
       React.useEffect(() => {
-        load();
-        const timer = setInterval(load, 4000);
-        return () => clearInterval(timer);
+        let stop = false;
+        let timer = null;
+        const tick = async () => {
+          const fast = await load();
+          if (stop) return;
+          // 有更新任务 / 检查在跑时 4 秒刷新一次；空闲 15 秒一次就够，别一直每 4 秒打两个接口
+          timer = setTimeout(tick, fast ? 4000 : 15000);
+        };
+        tick();
+        return () => { stop = true; if (timer) clearTimeout(timer); };
       }, []);
 
       const save = async (patch) => {
@@ -1251,7 +1267,7 @@ window.__ModuleLoader__.load({
             }, t('wuDownloadModel')) : null) : null));
     }
 
-    // ---------- 设置面板（设置 → 插件 → 语音对话）----------
+    // ---------- 设置面板（设置 → 语音对话）----------
     function Settings() {
       useUiLang();
       const [, force] = React.useState(0);
@@ -1382,8 +1398,12 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left', id: 'voice-tutor', order: 4,
         }, Panel));
-        ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
-          name: 'settings.plugins.tab', id: 'voice-chat', label: t('tabVoice'), order: 25,
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'voice-chat', label: t('tabVoice'), order: 25,
+        }, Settings));
+        // 0.3+：插件详情页（bundle 页）也显示同一份设置
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config', key: PKG_NAME,
         }, Settings));
         // 宿主切换界面语言时只改 <html lang>，这里跟一下，让已渲染的文案重画
         try {

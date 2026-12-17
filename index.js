@@ -6,6 +6,7 @@ import { promises as fs } from 'node:fs';
 import { existsSync, statSync, renameSync } from 'node:fs';
 import { synthesize as ttsLocal, catalog as ttsCatalog, available as ttsAvailable, sanitize as ttsSanitize } from './tts.mjs';
 import { collapseStutter } from './stutter.mjs';
+import { pcm16ToWav } from './wav.mjs';
 import {
   checkWhisperUpdates, applyFasterWhisperUpdate, applyModelUpdate,
   resolveModelRepo, hfCacheDir,
@@ -183,10 +184,11 @@ async function transcribeExternal(wav) {
 }
 
 // 外接 TTS：OpenAI 兼容 /v1/audio/speech（JSON）
-async function ttsExternal(text, voice) {
+async function ttsExternal(text, voice, signal) {
   const { url, key, model } = config.tts;
   const headers = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = 'Bearer ' + key;
+  const timeout = AbortSignal.timeout(60000);
   const r = await fetch(url, {
     method: 'POST',
     headers,
@@ -195,7 +197,7 @@ async function ttsExternal(text, voice) {
       input: text,
       voice: (voice && voice !== 'auto' ? voice : config.tts.voice) || 'alloy',
     }),
-    signal: AbortSignal.timeout(60000),
+    signal: signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!r.ok) throw new Error('外部合成 ' + r.status);
   return Buffer.from(await r.arrayBuffer());
@@ -257,9 +259,10 @@ function looksHallucinated(text) {
 }
 
 let llmService = null;   // 由 apply() 注入
+let llmCooldownUntil = 0; // 纠错失败（未登录 / 429 / 超时）后冷却 60 秒，别每句都白等 15 秒
 
 async function correctViaDsh(text) {
-  if (!llmService) return '';
+  if (!llmService || Date.now() < llmCooldownUntil) return '';
   let out = '';
   const stream = llmService.stream({
     provider: CORRECT_PROVIDER,
@@ -270,13 +273,20 @@ async function correctViaDsh(text) {
     messages: [{ role: 'user', content: [{ type: 'text', text }] }],
     signal: AbortSignal.timeout(15000),
   });
+  let finishKind = '';
   for await (const ch of stream) {
     if (ch && ch.type === 'text-delta') out += ch.text;
     if (ch && ch.type === 'finish') {
-      if (ch.reason && ch.reason.kind !== 'stop') log('correct-finish', ch.reason.kind, JSON.stringify(ch.reason).slice(0, 160));
+      finishKind = (ch.reason && ch.reason.kind) || '';
+      if (finishKind && finishKind !== 'stop') {
+        log('correct-finish', finishKind, JSON.stringify(ch.reason).slice(0, 160));
+        if (finishKind === 'error' || finishKind === 'aborted') llmCooldownUntil = Date.now() + 60000;
+      }
       break;
     }
   }
+  // 非正常结束（error / aborted / max-tokens …）时输出可能是半截，宁可不改，也别覆盖用户原句
+  if (finishKind && finishKind !== 'stop') return '';
   if (!out) log('correct-empty');
   return out.trim();
 }
@@ -290,6 +300,7 @@ async function correctText(text) {
     if (!fixed) return text;
     return fixed.replace(/^["'「『]|["'」』]$/g, '').split('\n')[0].trim() || text;
   } catch (e) {
+    llmCooldownUntil = Date.now() + 60000;
     log('correct-fail', String(e && e.message || e));
     return text;
   }
@@ -382,7 +393,9 @@ function dominantLang(t) {
 export { orderCandidates } from './lang.mjs';
 import { orderCandidates } from './lang.mjs';
 
-export const inject = ['webServer', 'connection'];
+// DSH 0.3+ 的路由准入由 webServer 的 auth:'required' 承担，不再硬依赖 connection；
+// 老版本（没有路由级 auth）仍用 ctx.get('connection').requestRejection 兜底。
+export const inject = ['webServer'];
 
 export function apply(ctx) {
   const web = ctx.get('webServer');
@@ -401,35 +414,90 @@ export function apply(ctx) {
   let lastSttAt = 0;
   let voicedAt = 0;         // 最近一次「语音输入」的时间；只有它之后的回复才朗读
   let lastSpoken = '';
+  let lastSpokenAt = 0;    // skip-dup 只看 5 秒内：连续两轮相同的「好的。」不能被永久吞掉
+  let synthGen = 0;        // 合成世代：新回复 / 退出语音 / 新合成开始后，旧的在途结果直接丢弃
+  let synthAbort = null;   // 当前在途合成的 AbortController
   let pending = null;      // { id, buf }
   let seq = 0;
   const seenTypes = new Set();
   let seenSilent = false;
 
-  const synth = async (text, lang) => {
+  // 宿主自带的朗读服务（DSH 0.3+ 的 textToSpeech；如 DeepSeek TTS，24 kHz PCM）。
+  // 只有当前 provider 已就绪才用；文本会交给该 provider，按 DSH 的配置走。
+  const ttsViaDsh = async (text, signal) => {
+    const svc = ctx.get('textToSpeech');
+    if (!svc || typeof svc.resolve !== 'function' || typeof svc.synthesize !== 'function') return null;
+    const snap = typeof svc.snapshot === 'function' ? svc.snapshot() : null;
+    if (snap) {
+      const pv = (snap.providers || []).find((p) => p && p.id === snap.selected);
+      if (!pv) return null;
+      if (pv.availability && pv.availability.phase !== 'ready') return null;
+    }
+    const spec = svc.resolve({ text });
+    const chunks = [];
+    let bytes = 0;
+    const timeout = AbortSignal.timeout(25000);
+    const sig = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout;
+    for await (const c of svc.synthesize(spec, sig)) {
+      const b = Buffer.from(c);
+      bytes += b.length;
+      if (bytes > 10 * 1024 * 1024) throw new Error('dsh-tts-too-large');
+      chunks.push(b);
+    }
+    if (!bytes) throw new Error('dsh-tts-empty');
+    const fmt = (spec.provider && spec.provider.info && spec.provider.info.audio) || {};
+    if (fmt.encoding && fmt.encoding !== 'pcm-s16le') throw new Error('dsh-tts-format ' + fmt.encoding);
+    const sr = Number(fmt.sampleRate) || 24000;
+    return { buf: pcm16ToWav(Buffer.concat(chunks), sr, 1), mime: 'audio/wav' };
+  };
+
+  // 返回 { buf, mime }：Edge / 桥是 MP3，DSH textToSpeech 是 WAV，MIME 必须如实透传
+  const synth = async (text, lang, signal) => {
     const voice = lang && lang !== 'auto' ? lang : 'auto';
+    const aborted = () => signal && signal.aborted;
+    if (aborted()) throw new Error('aborted');   // 取消后别再往下试下一级
     // 1) 设置里填的外接 TTS
     if (config.tts.url) {
-      try { return await ttsExternal(text, voice); }
-      catch (e) { log('tts-external-fail', String(e && e.message || e)); }
+      try { return { buf: await ttsExternal(text, voice, signal), mime: 'audio/mpeg' }; }
+      catch (e) { if (aborted()) throw new Error('aborted'); log('tts-external-fail', String(e && e.message || e)); }
     }
     // 2) 内置 Edge TTS（无外部进程）
     try {
       if (await ttsAvailable()) {
         const r = await ttsLocal(text, voice);
-        return r.buf;
+        return { buf: r.buf, mime: 'audio/mpeg' };
       }
     } catch (e) {
+      if (aborted()) throw new Error('aborted');
       log('tts-local-fail', String(e && e.message || e));
     }
-    const res = await fetch(TTS_BRIDGE, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input: text, voice }),
-      signal: AbortSignal.timeout(60000),
-    });
-    if (!res.ok) throw new Error('TTS ' + res.status);
-    return Buffer.from(await res.arrayBuffer());
+    if (aborted()) throw new Error('aborted');
+    // 3) 宿主自带的 textToSpeech（DSH 0.3+，如 DeepSeek TTS）：比本机桥可靠，先试它
+    try {
+      const out = await ttsViaDsh(text, signal);
+      if (out) return out;
+    } catch (e) {
+      if (aborted()) throw new Error('aborted');
+      log('tts-dsh-fail', String(e && e.message || e));
+    }
+    if (aborted()) throw new Error('aborted');
+    // 4) 本机 TTS 桥（8788，通常没起；给个短超时，别卡住浏览器兜底）
+    try {
+      const res = await fetch(TTS_BRIDGE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: text, voice }),
+        signal: signal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
+          : AbortSignal.timeout(15000),
+      });
+      if (!res.ok) throw new Error('TTS ' + res.status);
+      return { buf: Buffer.from(await res.arrayBuffer()), mime: 'audio/mpeg' };
+    } catch (e) {
+      if (aborted()) throw new Error('aborted');
+      log('tts-bridge-fail', String(e && e.message || e));
+    }
+    throw new Error('no tts available');
   };
 
   // ---- 本地 Whisper 更新检查（faster-whisper 包 + 模型 revision）----
@@ -605,8 +673,9 @@ export function apply(ctx) {
         return;
       }
       const text = extractText(event.data).slice(0, 600);
-      if (text && text === lastSpoken) { log('skip-dup'); return; }
+      if (text && text === lastSpoken && Date.now() - lastSpokenAt < 5000) { log('skip-dup'); return; }
       lastSpoken = text;
+      lastSpokenAt = Date.now();
       log('assistant-event', 'len=', text.length, 'head=', text.slice(0, 40));
       if (!text || text.length < 2) {
         try {
@@ -617,22 +686,31 @@ export function apply(ctx) {
         return;
       }
       setImmediate(async () => {
+        // 新合成开始就作废上一单：旧结果（含错误）回来后世代号对不上，直接丢弃
+        const myGen = ++synthGen;
+        try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
+        const ac = new AbortController();
+        synthAbort = ac;
         try {
           // 用「回复本身的文字」决定音色：回中文就中文音色，回英文就英文音色。
           // （之前跟随用户说话语言，导致中文回复被英文音色念成乱码）
           const voice = armedLang !== 'auto' ? armedLang : 'auto';
           log('synth-begin', 'len=', text.length, 'voice=', voice);
-          const buf = await synth(text, voice);
+          const out = await synth(text, voice, ac.signal);
+          if (myGen !== synthGen || !armedSession || String(armedSession) !== String(sid)) { log('synth-stale', 'id=', myGen); return; }
           voicedAt = 0;            // 每条语音输入只朗读一次回复
           seq += 1;
-          pending = { id: seq, buf };
-          log('synth-ok', 'bytes=', buf.length, 'id=', seq);
+          pending = { id: seq, buf: out.buf, mime: out.mime || 'audio/mpeg' };
+          log('synth-ok', 'bytes=', out.buf.length, 'id=', seq, 'mime=', out.mime || 'audio/mpeg');
         } catch (e) {
-          // Edge 端点不可用时别哑火：把文本交给浏览器原生 speechSynthesis 念
+          if (myGen !== synthGen || !armedSession || String(armedSession) !== String(sid)) { log('synth-stale-err', String(e && e.message || e)); return; }
+          // Edge / DSH TTS 都不可用时别哑火：把文本交给浏览器原生 speechSynthesis 念
           log('synth-fallback-browser', String(e && e.message || e));
           voicedAt = 0;
           seq += 1;
           pending = { id: seq, fallbackText: ttsSanitize(text), lang: dominantLang(text) };
+        } finally {
+          if (synthAbort === ac) synthAbort = null;
         }
       });
     } catch (e) {
@@ -640,14 +718,15 @@ export function apply(ctx) {
     }
   });
 
-  const handler = async (req, res) => {
-    // 准入校验：web.register 的 prefix 路由本身不过 Connection 的 Host/Origin 围栏，
-    // 这里逐请求问一次 connection，挡住跨站调用与 DNS 重绑定。拿不到服务就失败关闭。
+  const handler = async (req, res, peer) => {
+    // DSH 0.3+：WebServer 按路由 auth:'required' 完成准入，并把 owner peer 传进来；
+    // 旧版没有路由级 auth，也没有 peer，调用方用 connection.requestRejection 兜底。
+    // 两个都没有就失败关闭（503）。
     const rejection = (() => {
       try {
-        return connection && typeof connection.requestRejection === 'function'
-          ? connection.requestRejection(req)
-          : 503;
+        if (peer) return undefined;
+        if (connection && typeof connection.requestRejection === 'function') return connection.requestRejection(req);
+        return 503;
       } catch {
         return 503;
       }
@@ -702,8 +781,10 @@ export function apply(ctx) {
         });
         if (!b64) return json(res, 400, { error: 'missing audio' });
         if (body.sessionId) {
-          armedSession = String(body.sessionId);
-          armedAt = Date.now();
+          const nextArmed = String(body.sessionId);
+          // 同一会话里多次识别只续期；只有会话变了才重置时间基准（否则旧回复会被 skip-old 误丢）
+          if (String(armedSession) !== nextArmed) armedAt = Date.now();
+          armedSession = nextArmed;
           armedUntil = Date.now() + 15000;
           if (body.lang) armedLang = String(body.lang);
           log('auto-arm', armedSession, 'lang=', armedLang);
@@ -724,43 +805,53 @@ export function apply(ctx) {
         let langUsed = 'auto';
         let text = '';
         let engine = 'dsh';
+        let transcribed = false;   // 成功调用过任何一个引擎（哪怕结果为空串）：空结果不能当失败再往下穿透
         if (config.asr.url) {
           try {
             text = await transcribeExternal(wav);
             engine = 'external';
+            transcribed = true;
           } catch (e) {
             log('asr-external-fail', String(e && e.message || e));
           }
         }
-        if (!text && await whisperAvailable()) {
+        if (!transcribed && await whisperAvailable()) {
           try {
             const w = await transcribeWhisper(wav, sttLang, candLangs);
             text = String(w.text || '').trim();
             langUsed = w.language || sttLang;
             engine = 'whisper';
+            transcribed = true;
           } catch (e) {
             log('whisper-fail', String(e && e.message || e));
           }
         }
-        if (!text) {
+        if (!transcribed) {
           if (!speech || typeof speech.resolve !== 'function' || typeof speech.transcribe !== 'function') {
             return json(res, 503, {
               error: '未检测到可用语音识别服务（本机 Whisper 未启动，宿主也没有 speechToText）',
             });
           }
-          if (sttLang !== 'auto') {
-            try {
-              spec = speech.resolve({ audio: wav, language: sttLang });
-              langUsed = sttLang;
-            } catch {
+          try {
+            if (sttLang !== 'auto') {
+              try {
+                spec = speech.resolve({ audio: wav, language: sttLang });
+                langUsed = sttLang;
+              } catch {
+                spec = speech.resolve({ audio: wav });
+              }
+            } else {
               spec = speech.resolve({ audio: wav });
             }
-          } else {
-            spec = speech.resolve({ audio: wav });
+            const t = await speech.transcribe(spec, AbortSignal.timeout(120000));
+            text = String(t.text || '');
+            engine = 'dsh';
+            transcribed = true;
+          } catch (e) {
+            // 未登录 / 429 / 没有 provider：明确告诉前端是宿主识别失败，不要落成笼统 500
+            log('dsh-speech-fail', String(e && e.message || e));
+            return json(res, 502, { error: '宿主语音识别失败：' + String(e && e.message || e) });
           }
-          const t = await speech.transcribe(spec, AbortSignal.timeout(120000));
-          text = String(t.text || '');
-          engine = 'dsh';
         }
         // 先本地折掉口吃（来来来来 / 语语语），再走幻觉与去重判断
         text = collapseStutter(text);
@@ -909,12 +1000,29 @@ export function apply(ctx) {
           log('ignore-legacy-arm', 'v=', body.v, 'on=', body.on);
           return json(res, 200, { ignored: true, reason: 'legacy-client' });
         }
-        armedSession = body.on ? String(body.sessionId || '') || null : null;
-        armedAt = body.on ? Date.now() : 0;
+        const nextSession = body.on ? (String(body.sessionId || '') || null) : null;
+        const sameSession = !!body.on && !!armedSession && String(nextSession) === String(armedSession);
         armedUntil = body.on ? Date.now() + 15000 : 0;
-        if (body.on && body.lang) armedLang = String(body.lang);
-        lastSpoken = '';
-        if (!body.on) pending = null;
+        if (body.on) {
+          // 5 秒心跳只续 armedUntil。只有首次进入或切换会话才重置时间基准/去重/在途合成，
+          // 否则长回复（>7 秒）会被 skip-old 误丢、去重窗也会被心跳清掉。
+          if (!sameSession) {
+            armedAt = Date.now();
+            lastSpoken = ''; lastSpokenAt = 0;
+            pending = null;
+            synthGen += 1;
+            try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
+          }
+          if (body.lang) armedLang = String(body.lang);
+          armedSession = nextSession;
+        } else {
+          armedSession = null;
+          armedAt = 0;
+          lastSpoken = ''; lastSpokenAt = 0;
+          pending = null;
+          synthGen += 1;
+          try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
+        }
         log('arm', 'on=', body.on, 'session=', body.sessionId, '->', armedSession,
           'pk=', body.pk, 'recs=', body.recs, 'lang=', body.lang);
         return json(res, 200, { armed: !!armedSession, session: armedSession });
@@ -935,13 +1043,13 @@ export function apply(ctx) {
       if (!item.buf) {
         return json(res, 200, { id: item.id, fallbackText: item.fallbackText || '', lang: item.lang || 'auto' });
       }
-      return json(res, 200, { id: item.id, mime: 'audio/mpeg', audio: item.buf.toString('base64') });
+      return json(res, 200, { id: item.id, mime: item.mime || 'audio/mpeg', audio: item.buf.toString('base64') });
     }
 
     return json(res, 404, { error: 'not found' });
   };
 
-  ctx.effect(() => web.register({ kind: 'prefix', path: '/voice-tutor', handler }), 'voice-tutor: routes');
+  ctx.effect(() => web.register({ kind: 'prefix', path: '/voice-tutor', auth: 'required', handler }), 'voice-tutor: routes');
 
   // 启动后延迟几十秒做首次检查（不阻塞 apply / 语音主流程），之后按间隔定时检查
   configReady = loadConfig();

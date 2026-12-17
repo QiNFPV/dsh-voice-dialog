@@ -25,11 +25,12 @@ jobs:
           node test/lang-policy.test.mjs
           node test/stutter.test.mjs
           node test/i18n.test.mjs
+          node test/wav.test.mjs
 
       - name: Package dry-run
         run: |
           npm pack --dry-run --json > /tmp/pack.json
-          node -e "const p=require('/tmp/pack.json')[0]; const n=p.files.map(f=>f.path); for (const need of ['index.js','client.js','lang.mjs','stutter.mjs','locale/zh.json','locale/en.json']) if(!n.includes(need)) { console.error('missing in package:', need); process.exit(1); } console.log('package files:', n.length);"
+          node -e "const p=require('/tmp/pack.json')[0]; const n=p.files.map(f=>f.path); for (const need of ['index.js','client.js','lang.mjs','wav.mjs','stutter.mjs','locale/zh.json','locale/en.json']) if(!n.includes(need)) { console.error('missing in package:', need); process.exit(1); } console.log('package files:', n.length);"
 
       - name: Tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')

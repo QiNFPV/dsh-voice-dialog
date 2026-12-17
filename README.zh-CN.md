@@ -15,7 +15,7 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 - **识别纠错**：自动修正明显的识别错误（含长数字的句子跳过，避免改错号码、金额）
 - **语音朗读**：按回复语言选音色；日语回复的假名注音在朗读前自动去掉，不念两遍
 - **可打断**：朗读时开口说话，立刻停止播放并听你说
-- **空闲退出**：10 秒没说话自动退出，不会一直占着麦克风
+- **空闲退出**：约 20 秒没说话自动退出；等助手回复期间不计时，不会一直占着麦克风
 - **只念语音的回复**：打字发来的消息不会出声
 - **口吃折叠**：说话打结时重复的字（来来来来）发送前自动收掉
 - **短句更稳**：嗯 / 对 / 好的 这类很短的回答会按正确语言识别，不再被丢掉或识别成英文
@@ -25,26 +25,27 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 
 ## 要求
 
-- DeepSeek Harness 0.2.x（桌面端 / Web）
+- DeepSeek Harness 0.3.0-rc.2 或更高（0.3.x；0.2.x 请用 0.1.5）
 - 默认配置不需要 Python、不需要 ffmpeg、不需要额外服务
-- 朗读使用微软 Edge TTS，需要能访问 `speech.platform.bing.com`
+- 朗读默认走微软 Edge TTS，需要能访问 `speech.platform.bing.com`；失败时回落到 DSH 自带的 `textToSpeech`（如 DeepSeek TTS），再不行用本机 TTS 桥，最后用浏览器朗读
 - 可选：本机跑一个 Whisper 桥（`faster-whisper`），识别更准
 
 ## 安全说明
 
-- 每个 /voice-tutor/* 路由都会先向 DSH 的 connection 服务要一次准入（equestRejection，与 DSH 自带路由同一道围栏）：跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉，只有已登录的 DSH 会话能访问。
+- 每个 /voice-tutor/* 路由注册时都带 `auth: 'required'`，由 DSH 0.3 的 WebServer 先做 Host/Origin 围栏和登录校验，再把已认证的 owner peer 交给处理函数；跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉。旧版 DSH 没有路由级 auth 时，仍回落到 `connection.requestRejection`，两者都没有就失败关闭（503）。
+equestRejection，与 DSH 自带路由同一道围栏）：跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉，只有已登录的 DSH 会话能访问。
 - API Key 只写不读：GET /voice-tutor/config 只回「是否已设置」，不回原文；设置页里可以显式清除。
 - 外接接口只接受 http(s) 地址，保存非 http 的 URL 会被拒绝。
 - 执行 Whisper / 模型更新，除了界面二次确认，还要求同会话下发的一次性 token（90 秒有效、只能用一次）。
 - 设置（含 API Key）以明文存放在 ~/.dsh/voice-tutor-config.json，只有文件权限这一层保护；建议用可随时吊销的 key。
-- 回复朗读走微软 Edge 浏览器的在线朗读端点（speech.platform.bing.com），回复文字会发给微软；它不是面向第三方的正式 API，端点和令牌变动时会失效。
+- 回复朗读优先走微软 Edge 浏览器的在线朗读端点（speech.platform.bing.com），回复文字会发给微软；它不是面向第三方的正式 API，端点和令牌变动时会失效。Edge 不可用且 DSH 配置了 `textToSpeech` 时，回复文字会交给 DSH 当前选中的朗读提供方（例如 DeepSeek TTS，按你的 DeepSeek 账号计费/鉴权）；两者都不可用才用浏览器本地朗读，此时文字不出本机。
 
 ## 安装
 
 ### 用发布包安装
 
 1. 从 [Releases](https://github.com/QiNFPV/dsh-voice-dialog/releases) 下载
-   `dsh-voice-dialog-0.1.5.tgz`。
+   `dsh-voice-dialog-0.2.0.tgz`。
 2. 把文件放到一个固定位置（不要放 `/tmp` 或 `%TEMP%`），然后用 DSH 的插件管理器安装
    （设置 → 插件 → 从文件安装）。
 3. 确认 profile 的 bundle 列表里有 `dsh-voice-dialog`，然后完全退出 DSH 再打开。
@@ -52,7 +53,7 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 等价的命令行方式：
 
 ```bash
-dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
+dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
 ```
 
 然后把 `dsh-voice-dialog` 加入 profile 的 `dsh.profile.bundles`，重启 DSH。
@@ -73,15 +74,16 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 3. 识别文字进入输入框，2 秒后自动发送；这 2 秒内按任意键或点一下输入框即可暂停，
    改完按回车。
 4. 回复会被朗读；朗读时开口说话可以打断。
-5. 再点一次麦克风，或 10 秒不说话，退出语音模式。
+5. 再点一次麦克风，或约 20 秒不说话，退出语音模式。
 
-输入框旁边的语言下拉只决定**朗读用哪种声音**；识别语言始终自动判定。
+输入框旁边的语言下拉决定**朗读用哪种声音**；识别语言默认自动判定，也可以在设置里固定成某一种。
 
 ## 设置
 
-**设置 → 插件 → 语音对话**
+**设置 → 语音对话**（DSH 0.3+；在「插件」页打开本插件详情也能看到同一份设置）
 
-- **语言勾选**：决定下拉里出现哪些语言（默认 自动 / 中文 / English / 日本語）
+- **识别语言**：自动或固定某一种；固定后短句（嗯 / 对 / 好的）不会被判成别的语言
+- **语言勾选**：决定下拉里出现哪些语言（默认 6 种：中文 / English / 日本語 / 한국어 / Español / Français）
 - **显示全部音色（高级）**：可选更多 Edge 音色
 - **识别结果自动纠错**：修正明显的错字；含长数字的句子跳过
 - **外接接口（可选）**：填写 OpenAI 兼容的识别 / 合成地址与密钥，留空即用内置
@@ -164,6 +166,14 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 
 ## 更新记录
 
+
+### 0.2.0
+
+- **适配 DSH 0.3.0-rc.2。** DSH 0.3 移除了 `connection.requestRejection`，路由注册改为 `webServer.register(..., auth)` 并接收 peer。本版把 /voice-tutor/* 注册为 `auth: 'required'`，由 WebServer 校验登录与来源后把 owner peer 交给处理函数；旧版 DSH 仍保留 `requestRejection` 兼容分支。0.1.5 在 0.3 上所有路由都会被自己的守卫判成 503，必须升级。
+- **设置页迁到新槽位。** DSH 0.3 删除了 `settings.plugins.tab`，本版把设置页注册到 `settings.section`（设置 → 语音对话），并在插件详情页通过 `plugins.bundle.config` 显示同一份设置。
+- **新增朗读兜底：DSH `textToSpeech`。** Edge TTS（以及本机 TTS 桥）不可用时，改由 DSH 自己的朗读服务合成（例如 DeepSeek TTS，24 kHz 16 位 PCM，自动补 WAV 头给浏览器播放）；再不可用才回落浏览器 `speechSynthesis`。新增 `wav.mjs` 纯函数与单测。
+- **声明兼容范围。** package.json 增加 `engines.dsh: ^0.3.0-rc.2`，DSH 0.2.x 会明确拒绝安装而不是装上后路由全 503。
+- 自检脚本新增 DSH 0.3 兼容面检查（auth、peer、settings.section、textToSpeech），CI 增加 wav 单测。
 ### 0.1.5
 
 - **语言更多，但不更容易误判。** 语言菜单默认从 3 种扩到 6 种（中文 / English / 日本語 / 한국어 / Español / Français），内置音色扩到 18 种语言。识别候选硬性截断为 4 个，顺序是「固定语言 → 界面语言 → 你勾选的语种」；桥只在脚本明显不符时改判（中文被解成拉丁字母、或日语结果没有假名），拉丁语之间不再互相抢。
@@ -175,7 +185,8 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 ### 0.1.4
 
 - **安全：/voice-tutor/* 每个路由都先做准入校验。** 每个请求先向 DSH 的 connection 服务要一次
-  equestRejection：Host/Origin 围栏和登录态在任何处理逻辑之前生效，拿不到该服务时失败关闭（503）。
+  
+equestRejection：Host/Origin 围栏和登录态在任何处理逻辑之前生效，拿不到该服务时失败关闭（503）。
   跨站调用与 DNS 重绑定再也碰不到配置、识别、合成和更新任务。
 - **API Key 只写不读。** GET /voice-tutor/config 回 keySet 标志而不是 key 原文；留空保存保持原值，
   设置页新增显式的「清除密钥」按钮；外接接口只接受 http(s) 地址。
@@ -225,10 +236,10 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.1.5.tgz
 
 ## 兼容性说明
 
-- 需要 DSH 0.2.x；已在 0.2.2-rc.1 上验证（Windows 与 macOS 26.1 arm64）。
+- 需要 DSH 0.3.0-rc.2 或更高 0.3.x；已在 0.3.0-rc.2（Windows 桌面版）上验证。DSH 0.2.x 请用 0.1.5。
 - 客户端只依赖加载器内建的 `react`，不需要注入任何运行时包（`dsh.client.inject` 为 `[]`）。
 - 宿主侧依赖 `ws`（纯 JS，无安装脚本）。
-- 识别默认用 DSH 自带 SenseVoice；朗读走进程内 Edge TTS WebSocket，不需要额外服务。
+- 识别顺序：外接 ASR（可选）→ 本机 Whisper 桥 → DSH `speechToText`（DSH 0.3 默认可能是 DeepSeek 云端识别）；朗读顺序：外接 TTS（可选）→ 进程内 Edge TTS → DSH `textToSpeech` → 本机 TTS 桥 → 浏览器 `speechSynthesis`。
 - `ffmpeg` 只在收到非 WAV 音频时作为兜底转码，可以不装；可用 `VOICE_TUTOR_FFMPEG` 覆盖。
 - 配置与日志都落在 `~/.dsh/`，多平台一致；删除该目录下的 `voice-tutor-config.json`
   即可恢复默认设置。

@@ -8,7 +8,7 @@ APIs, update checking and troubleshooting.
 ```
 Microphone (VAD) → MediaRecorder → decodeAudioData → 16k WAV
         → POST /voice-tutor/stt
-        → Whisper / external API / DSH built-in SenseVoice
+        → Whisper / external API / DSH speechToText (SenseVoice or DeepSeek cloud)
         → text into the composer (2 s window) → auto-send or edit
         → host listens for assistant/message → speech is synthesized and queued
         → the client polls for audio and plays it → barge-in is allowed meanwhile
@@ -18,6 +18,7 @@ Host routes: `/voice-tutor/stt`, `/voice-tutor/correct`, `/voice-tutor/arm`,
 `/voice-tutor/audio`, `/voice-tutor/voices`, `/voice-tutor/config`,
 `/voice-tutor/whisper-update`, `/voice-tutor/whisper-update/check`,
 `/voice-tutor/whisper-update/apply`, `/voice-tutor/debug`.
+Every route is registered with `auth: 'required'`: on DSH 0.3 the WebServer checks sign-in and Host/Origin and hands the owner peer to the handler; on older DSH it falls back to `connection.requestRejection`, and with neither it answers 503.
 
 ## Voice session behaviour
 
@@ -41,7 +42,7 @@ Tried in order; each failure falls back to the next:
    multipart fields `file` + `model`, returning `{"text": "..."}`.
    Works with OpenAI, Groq, SiliconFlow, Azure OpenAI and self-hosted gateways.
 2. **Local Whisper bridge** — `http://127.0.0.1:8789/v1/audio/transcriptions` (optional)
-3. **DSH built-in SenseVoice** — default, no configuration needed
+3. **DSH `speechToText`** — provided by the DSH voice-input bundle: on DSH 0.3 it uses cloud recognition (deepseek-asr) by default when a DeepSeek account / API key is available, with local SenseVoice also selectable
 
 ## Speech backends
 
@@ -51,7 +52,9 @@ Tried in order; each failure falls back to the next:
 2. **Built-in Edge TTS** — the plugin connects to the Edge TTS WebSocket directly with `ws`, ships
    common voices (and can build the language/voice list from the voice catalog), and needs no
    external process.
-3. An external TTS bridge if one is running on this machine.
+3. **DSH `textToSpeech`** (DSH 0.3+) — e.g. DeepSeek TTS; returns 24 kHz 16-bit mono PCM, which the plugin wraps in a WAV header for the browser.
+4. A local TTS bridge if one is running on this machine.
+5. **Browser speechSynthesis** — spoken locally; reply text does not leave the machine.
 
 External settings are stored in `~/.dsh/voice-tutor-config.json`. Providers with a different request
 shape (ElevenLabs, Google Cloud TTS, …) require changing `ttsExternal()` in `index.js`.
@@ -72,7 +75,7 @@ ffmpeg is available, the host converts it as a compatibility fallback.
 
 ## Voices
 
-- 13 built-in Edge voices (Chinese / English / Japanese / Korean / French / German / Spanish /
+- 18 built-in Edge languages (Chinese / English / Japanese / Korean / French / German / Spanish / Italian / Portuguese / Russian / Arabic / Hindi / Thai / Vietnamese / Turkish / Dutch / Polish / Swedish)
   Italian / Portuguese / Russian)
 - `voice: "auto"` picks a voice based on the reply's main language
 - Japanese kanji annotations such as `写真（しゃしん）` are stripped before speaking so they are not
