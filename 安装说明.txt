@@ -1,8 +1,8 @@
-DSH 语音对话 · v0.2.0 · 本地安装说明
+DSH 语音对话 · v0.2.2 · 本地安装说明
 =====================================
 
 语言：本文件是简体中文版；英文版见 install-notes.en.txt。
-版本：0.2.0（适配 DSH 0.3.0-rc.2：路由认证改用 WebServer auth required，设置页迁到 settings.section，新增 DSH textToSpeech 朗读兜底）
+版本：0.2.2（适配 DSH 0.3.0-rc.2：路由认证改用 WebServer auth required，设置页迁到 settings.section，新增 DSH textToSpeech 朗读兜底）
 
 本版包含什么
 ------------
@@ -77,4 +77,4 @@ DSH 语音对话 · v0.2.0 · 本地安装说明
 · Whisper 更新失败 → 看日志里的 wu-apply / pip / 重启错误和回滚结果；
   旧模型缓存不会被删除
 
-版本 0.2.0 · MIT License · 上游 https://github.com/QiNFPV/dsh-voice-dialog
+版本 0.2.2 · MIT License · 上游 https://github.com/QiNFPV/dsh-voice-dialog

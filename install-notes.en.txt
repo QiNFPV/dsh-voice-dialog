@@ -1,8 +1,8 @@
-DSH Voice Dialog · v0.2.0 · Local installation notes
+DSH Voice Dialog · v0.2.2 · Local installation notes
 ====================================================
 
 Language: this is the English edition; the Chinese edition is 安装说明.txt.
-Version: 0.2.0 (DSH 0.3.0-rc.2 compatibility: routes use WebServer auth required, settings moved to settings.section, DSH textToSpeech fallback)
+Version: 0.2.2 (DSH 0.3.0-rc.2 compatibility: routes use WebServer auth required, settings moved to settings.section, DSH textToSpeech fallback)
 
 What is in this release
 -----------------------
@@ -85,4 +85,4 @@ a new ordinary chat session, or leave voice mode before continuing the discussio
 - Whisper update fails: inspect wu-apply / pip / restart errors and the rollback result in the log;
   the old model cache is never deleted
 
-Version 0.2.0 · MIT License · Upstream https://github.com/QiNFPV/dsh-voice-dialog
+Version 0.2.2 · MIT License · Upstream https://github.com/QiNFPV/dsh-voice-dialog

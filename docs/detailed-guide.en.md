@@ -52,7 +52,7 @@ Tried in order; each failure falls back to the next:
 2. **Built-in Edge TTS** — the plugin connects to the Edge TTS WebSocket directly with `ws`, ships
    common voices (and can build the language/voice list from the voice catalog), and needs no
    external process.
-3. **DSH `textToSpeech`** (DSH 0.3+) — e.g. DeepSeek TTS; returns 24 kHz 16-bit mono PCM, which the plugin wraps in a WAV header for the browser.
+3. **DSH `textToSpeech`** (DSH 0.3+) — e.g. DeepSeek TTS; returns 24 kHz 16-bit mono PCM, which the plugin wraps in a WAV header for the browser. DSH's own read-aloud bundle (dsh-read-aloud-bundle, the manual speaker button under each reply) is another consumer of the same registry and shares the provider and voice setting (`stella` / `tide`); failures trip a breaker by `SpeechSynthesisError.code`: sign-in/quota 5 minutes, rate limit 60 seconds, three other failures (timeouts/service errors/empty audio) counted across replies 5 minutes, reset when sign-in state or provider changes; `text-rejected` neither trips nor retries.
 4. A local TTS bridge if one is running on this machine.
 5. **Browser speechSynthesis** — spoken locally; reply text does not leave the machine.
 

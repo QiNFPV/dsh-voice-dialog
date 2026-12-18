@@ -413,42 +413,112 @@ export function apply(ctx) {
   let lastSttNorm = '';
   let lastSttAt = 0;
   let voicedAt = 0;         // 最近一次「语音输入」的时间；只有它之后的回复才朗读
+  // 语音轮次：从一句语音输入开始，到该会话 turn/end（或用户改打字 / 退出语音）为止。
+  // 工具调用 / 电脑操作（如 cua_flow）可能跑几分钟，这期间朗读资格不再被 60 秒掐断。
+  let voiceTurn = null;      // { sid, at, active }
+  let pendingVoice = null;   // { until, raw, fixed, manual }：最近一条待确认的语音草稿（判定下一条用户消息是否就是它）
+  const VOICE_TURN_MAX_MS = 20 * 60 * 1000;
+  const voiceTurnLive = (sid, now = Date.now()) => !!(voiceTurn && voiceTurn.active
+    && String(voiceTurn.sid) === String(sid) && now - voiceTurn.at < VOICE_TURN_MAX_MS);
+  // 归一化与「是否同一句」比较：取消自动发送后自己打的字不能被当成语音；手动草稿允许少量修改
+  const normVoiceText = (s) => String(s || '').toLowerCase().replace(/[\s.,!?。，！？'’"'“”‘’、；;：:]/g, '');
+  const bigrams = (s) => { const m = new Map(); for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); m.set(g, (m.get(g) || 0) + 1); } return m; };
+  const looksLikeDraft = (said, draft) => {
+    if (!said || !draft) return false;
+    if (said === draft) return true;
+    if (said.length < 2 || draft.length < 2) return false;
+    const a = bigrams(said); const b = bigrams(draft);
+    let inter = 0, aTotal = 0, bTotal = 0;
+    for (const v of a.values()) aTotal += v;
+    for (const v of b.values()) bTotal += v;
+    for (const [g, n] of b) { if (a.has(g)) inter += Math.min(n, a.get(g)); }
+    const union = aTotal + bTotal - inter;
+    return union > 0 && inter / union >= 0.6;   // 二元组 Jaccard ≥ 0.6 视为同一句（小幅改字仍算）
+  };
   let lastSpoken = '';
   let lastSpokenAt = 0;    // skip-dup 只看 5 秒内：连续两轮相同的「好的。」不能被永久吞掉
   let synthGen = 0;        // 合成世代：新回复 / 退出语音 / 新合成开始后，旧的在途结果直接丢弃
   let synthAbort = null;   // 当前在途合成的 AbortController
+  let synthBusy = 0;       // 正在合成的任务数（/arm 回报 waiting 时把「合成中/待取音频」也算作仍在进行）
   let pending = null;      // { id, buf }
   let seq = 0;
   const seenTypes = new Set();
   let seenSilent = false;
 
   // 宿主自带的朗读服务（DSH 0.3+ 的 textToSpeech；如 DeepSeek TTS，24 kHz PCM）。
-  // 只有当前 provider 已就绪才用；文本会交给该 provider，按 DSH 的配置走。
+  // 只有当前 provider 已就绪才用；文本会交给该 provider，按 DSH 的配置走（音色也在 DSH 朗读设置里选）。
+  // 失败按 SpeechSynthesisError.code 分级熔断：登录/额度问题冷却 5 分钟，限流 60 秒，
+  // 其余连续 3 次失败冷却 5 分钟——避免每条回复都白等一个已知不可用的付费 provider。
+  let dshTtsUntil = 0;
+  let dshTtsFails = 0;
+  let dshTtsLastSel = '';   // 上一次看到的 selected|availability.phase：变了就视为 provider / 登录态变了
+  const noteDshTtsError = (e) => {
+    // DOMException（超时/中止）的 code 是数字（如 23），只认 SpeechSynthesisError 的字符串 code
+    const code = typeof (e && e.code) === 'string' ? e.code : '';
+    const now = Date.now();
+    if (code === 'sign-in-required' || code === 'api-key-invalid' || code === 'quota-exceeded') {
+      dshTtsUntil = now + 300000; dshTtsFails = 0;
+    } else if (code === 'rate-limited') {
+      dshTtsUntil = now + 60000; dshTtsFails = 0;
+    } else if (code === 'text-rejected') {
+      // 文本本身被拒：不熔断 provider，也不重试同一段
+    } else {
+      dshTtsFails += 1;
+      if (dshTtsFails >= 3) { dshTtsUntil = now + 300000; dshTtsFails = 0; }
+    }
+    log('tts-dsh-fail', code || (e && e.name) || '', String(e && e.message || e).slice(0, 160),
+      dshTtsUntil > now ? 'cool=' + Math.round((dshTtsUntil - now) / 1000) + 's' : '');
+  };
   const ttsViaDsh = async (text, signal) => {
     const svc = ctx.get('textToSpeech');
     if (!svc || typeof svc.resolve !== 'function' || typeof svc.synthesize !== 'function') return null;
+    // 付费 provider 只收清洗后的纯文本：去掉 markdown/代码块/URL，清洗后为空就不发请求
+    const clean = ttsSanitize(text).trim();
+    if (!clean) return null;
+    text = clean;
+    let channels = 1;
     const snap = typeof svc.snapshot === 'function' ? svc.snapshot() : null;
     if (snap) {
       const pv = (snap.providers || []).find((p) => p && p.id === snap.selected);
       if (!pv) return null;
+      const phase = (pv.availability && pv.availability.phase) || '';
+      const selKey = String(snap.selected || '') + '|' + phase;
+      if (selKey !== dshTtsLastSel) {
+        // provider 或可用性变了（登录好了 / 换了 provider）：清掉旧熔断，给新状态一次机会
+        dshTtsLastSel = selKey; dshTtsUntil = 0; dshTtsFails = 0;
+      }
       if (pv.availability && pv.availability.phase !== 'ready') return null;
+      if (Number(pv.channels) > 0) channels = Math.floor(Number(pv.channels));
+      // 超过 provider 的文本上限时 resolve 必然抛 text-rejected：直接跳过，别浪费一次调用
+      if (Number(pv.maxCharacters) > 0 && text.length > Number(pv.maxCharacters)) {
+        log('tts-dsh-skip-long', text.length, '>', pv.maxCharacters);
+        return null;
+      }
     }
-    const spec = svc.resolve({ text });
-    const chunks = [];
-    let bytes = 0;
-    const timeout = AbortSignal.timeout(25000);
-    const sig = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout;
-    for await (const c of svc.synthesize(spec, sig)) {
-      const b = Buffer.from(c);
-      bytes += b.length;
-      if (bytes > 10 * 1024 * 1024) throw new Error('dsh-tts-too-large');
-      chunks.push(b);
+    if (Date.now() < dshTtsUntil) return null;
+    try {
+      const spec = svc.resolve({ text });
+      const chunks = [];
+      let bytes = 0;
+      const timeout = AbortSignal.timeout(25000);
+      const sig = signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : timeout;
+      for await (const c of svc.synthesize(spec, sig)) {
+        const b = Buffer.from(c);
+        bytes += b.length;
+        if (bytes > 10 * 1024 * 1024) throw new Error('dsh-tts-too-large');
+        chunks.push(b);
+      }
+      if (!bytes) throw new Error('dsh-tts-empty');
+      const fmt = (spec.provider && spec.provider.info && spec.provider.info.audio) || {};
+      if (fmt.encoding && fmt.encoding !== 'pcm-s16le') throw new Error('dsh-tts-format ' + fmt.encoding);
+      const sr = Number(fmt.sampleRate) || 24000;
+      dshTtsFails = 0;
+      return { buf: pcm16ToWav(Buffer.concat(chunks), sr, channels), mime: 'audio/wav', engine: 'dsh-tts' };
+    } catch (e) {
+      if (signal && signal.aborted) throw new Error('aborted');
+      noteDshTtsError(e);
+      return null;
     }
-    if (!bytes) throw new Error('dsh-tts-empty');
-    const fmt = (spec.provider && spec.provider.info && spec.provider.info.audio) || {};
-    if (fmt.encoding && fmt.encoding !== 'pcm-s16le') throw new Error('dsh-tts-format ' + fmt.encoding);
-    const sr = Number(fmt.sampleRate) || 24000;
-    return { buf: pcm16ToWav(Buffer.concat(chunks), sr, 1), mime: 'audio/wav' };
   };
 
   // 返回 { buf, mime }：Edge / 桥是 MP3，DSH textToSpeech 是 WAV，MIME 必须如实透传
@@ -458,14 +528,17 @@ export function apply(ctx) {
     if (aborted()) throw new Error('aborted');   // 取消后别再往下试下一级
     // 1) 设置里填的外接 TTS
     if (config.tts.url) {
-      try { return { buf: await ttsExternal(text, voice, signal), mime: 'audio/mpeg' }; }
+      try {
+        const cleanExt = ttsSanitize(text).trim();   // 外接 TTS 同样只送清洗后的纯文本
+        if (cleanExt) return { buf: await ttsExternal(cleanExt, voice, signal), mime: 'audio/mpeg', engine: 'external' };
+      }
       catch (e) { if (aborted()) throw new Error('aborted'); log('tts-external-fail', String(e && e.message || e)); }
     }
     // 2) 内置 Edge TTS（无外部进程）
     try {
       if (await ttsAvailable()) {
         const r = await ttsLocal(text, voice);
-        return { buf: r.buf, mime: 'audio/mpeg' };
+        return { buf: r.buf, mime: 'audio/mpeg', engine: 'edge' };
       }
     } catch (e) {
       if (aborted()) throw new Error('aborted');
@@ -492,7 +565,7 @@ export function apply(ctx) {
           : AbortSignal.timeout(15000),
       });
       if (!res.ok) throw new Error('TTS ' + res.status);
-      return { buf: Buffer.from(await res.arrayBuffer()), mime: 'audio/mpeg' };
+      return { buf: Buffer.from(await res.arrayBuffer()), mime: 'audio/mpeg', engine: 'bridge' };
     } catch (e) {
       if (aborted()) throw new Error('aborted');
       log('tts-bridge-fail', String(e && e.message || e));
@@ -643,24 +716,46 @@ export function apply(ctx) {
         log('event-type-seen', type, 'sid=', sid, 'armed=', armedSession);
       }
       if (!armedSession) return;
-      if (Date.now() > armedUntil) { armedSession = null; log('arm-expired'); return; }
+      if (Date.now() > armedUntil) { armedSession = null; voiceTurn = null; pendingVoice = null; log('arm-expired'); return; }
       if (String(sid) !== String(armedSession)) {
         log('skip-wrong-session', 'event-sid=', sid, 'armed=', armedSession, 'type=', type);
         return;
       }
+      // 语音轮次跟踪：step/*、tool/call、tool/result 等任何事件都续期，直到 turn/end（或超 20 分钟上限）
+      const nowTs = Date.now();
+      const turnHere = voiceTurnLive(sid, nowTs);
+      if (turnHere) voiceTurn.at = nowTs;
+      else if (voiceTurn && String(voiceTurn.sid) === String(sid)) voiceTurn = null;
+      if (type === 'turn/end') {
+        if (turnHere) { voiceTurn = null; voicedAt = 0; log('voice-turn-end'); }
+        return;
+      }
       if (type === 'user/message') {
-        const kind = (lastSttAt && Date.now() - lastSttAt < 5000) ? 'voice' : 'text';
-        if (kind === 'text') voicedAt = 0;   // 打字消息：不许朗读回复
         const said = extractText(event.data).slice(0, 300);
+        const saidNorm = normVoiceText(said);
+        // 语音来源必须同时满足「在确认窗口内」且「正文对得上那条语音草稿」（原始或纠错后的文本，允许少量修改）。
+        // 只按时间判会把「取消自动发送后自己打的字」误当语音；也不会因用户手动确认花了超过 2 分钟而误读键盘消息。
+        const pv = pendingVoice;
+        pendingVoice = null;
+        let byPending = false;
+        if (pv && nowTs < pv.until && saidNorm) {
+          byPending = looksLikeDraft(saidNorm, pv.raw) || looksLikeDraft(saidNorm, pv.fixed);
+        }
+        // 没有待确认草稿时保留旧行为（STT 后 5 秒内算语音）
+        const byRecent = !pv && !!(lastSttAt && nowTs - lastSttAt < 5000);
+        const kind = (byPending || byRecent) ? 'voice' : 'text';
+        if (kind === 'text') { voicedAt = 0; voiceTurn = null; }   // 打字消息：不许朗读回复
+        else voiceTurn = { sid: String(sid), at: nowTs, active: true };
         fs.writeFile(INPUT_FILE, JSON.stringify({
           kind, at: new Date().toISOString(), text: said,
         }, null, 2)).catch(() => {});
-        log('input-kind', kind, said.slice(0, 24));
+        log('input-kind', kind, 'src=', byPending ? 'voice-draft' : (byRecent ? 'recent-stt' : 'typed'), said.slice(0, 24));
         return;
       }
       if (type !== 'assistant/message') return;
-      // 只有「语音输入之后」的回复才朗读：键盘打字时不发声
-      if (!voicedAt || Date.now() - voicedAt > 60000) {
+      // 只有「语音输入之后」的回复才朗读：键盘打字时不发声；语音轮次进行中不受 60 秒限制
+      const turnStill = voiceTurnLive(sid);
+      if (!voicedAt || (Date.now() - voicedAt > 60000 && !turnStill)) {
         if (!seenSilent) { seenSilent = true; log('skip-not-voice'); }
         return;
       }      // 只念新发生的回复：会话重放历史事件时，旧消息一律跳过
@@ -672,7 +767,8 @@ export function apply(ctx) {
         log('skip-old', 'eventT=', ms, 'armedAt=', armedAt);
         return;
       }
-      const text = extractText(event.data).slice(0, 600);
+      // 截断后若落在代理对中间，去掉孤立的高代理项（否则 TTS 会 400 text-rejected）
+      const text = extractText(event.data).slice(0, 600).replace(/[\uD800-\uDBFF]$/, '');
       if (text && text === lastSpoken && Date.now() - lastSpokenAt < 5000) { log('skip-dup'); return; }
       lastSpoken = text;
       lastSpokenAt = Date.now();
@@ -691,6 +787,7 @@ export function apply(ctx) {
         try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
         const ac = new AbortController();
         synthAbort = ac;
+        synthBusy += 1;
         try {
           // 用「回复本身的文字」决定音色：回中文就中文音色，回英文就英文音色。
           // （之前跟随用户说话语言，导致中文回复被英文音色念成乱码）
@@ -698,19 +795,20 @@ export function apply(ctx) {
           log('synth-begin', 'len=', text.length, 'voice=', voice);
           const out = await synth(text, voice, ac.signal);
           if (myGen !== synthGen || !armedSession || String(armedSession) !== String(sid)) { log('synth-stale', 'id=', myGen); return; }
-          voicedAt = 0;            // 每条语音输入只朗读一次回复
+          if (!voiceTurnLive(sid)) voicedAt = 0;   // 同一语音轮次里的后续（最终）回复仍要朗读；轮次结束后才清
           seq += 1;
           pending = { id: seq, buf: out.buf, mime: out.mime || 'audio/mpeg' };
-          log('synth-ok', 'bytes=', out.buf.length, 'id=', seq, 'mime=', out.mime || 'audio/mpeg');
+          log('synth-ok', 'bytes=', out.buf.length, 'id=', seq, 'mime=', out.mime || 'audio/mpeg', 'engine=', out.engine || '');
         } catch (e) {
           if (myGen !== synthGen || !armedSession || String(armedSession) !== String(sid)) { log('synth-stale-err', String(e && e.message || e)); return; }
           // Edge / DSH TTS 都不可用时别哑火：把文本交给浏览器原生 speechSynthesis 念
           log('synth-fallback-browser', String(e && e.message || e));
-          voicedAt = 0;
+          if (!voiceTurnLive(sid)) voicedAt = 0;
           seq += 1;
           pending = { id: seq, fallbackText: ttsSanitize(text), lang: dominantLang(text) };
         } finally {
           if (synthAbort === ac) synthAbort = null;
+          synthBusy = Math.max(0, synthBusy - 1);
         }
       });
     } catch (e) {
@@ -783,7 +881,7 @@ export function apply(ctx) {
         if (body.sessionId) {
           const nextArmed = String(body.sessionId);
           // 同一会话里多次识别只续期；只有会话变了才重置时间基准（否则旧回复会被 skip-old 误丢）
-          if (String(armedSession) !== nextArmed) armedAt = Date.now();
+          if (String(armedSession) !== nextArmed) { armedAt = Date.now(); pendingVoice = null; }   // 隐式切会话：旧草稿作废
           armedSession = nextArmed;
           armedUntil = Date.now() + 15000;
           if (body.lang) armedLang = String(body.lang);
@@ -872,6 +970,12 @@ export function apply(ctx) {
           lastSttNorm = norm; lastSttAt = nowMs;
           voicedAt = Date.now();     // 这句是语音输入：下一次回复要朗读
           seenSilent = false;
+          // 这里只记「待确认语音草稿」，绝不在此创建 voiceTurn：用户可能清空草稿永不发送，
+          // 那样 voiceTurn 会僵死 20 分钟、/arm 一直回报 waiting。轮次只在 user/message 确认后创建。
+          // 确认窗口：manual → 2 分钟（用户核对后按回车才发）；定时档 → 延时 + 8 秒缓冲
+          const sm = String(body.sendMode || '');
+          const waitMs = sm === 'manual' ? 120000 : ((Number(sm) === 5 ? 5 : 2) * 1000 + 8000);
+          pendingVoice = { until: Date.now() + waitMs, raw: norm, fixed: '', manual: sm === 'manual' };
         }
 
         log('stt-ok', 'engine=', engine, 'lang=', langUsed, 'spoken=', spoken, 'text=', String(text).slice(0, 30));
@@ -893,6 +997,10 @@ export function apply(ctx) {
         if (!raw) return json(res, 200, { text: '' });
         const fixed = await correctText(raw);
         if (fixed !== raw) log('corrected', JSON.stringify(raw.slice(0, 30)), '->', JSON.stringify(fixed.slice(0, 30)));
+        // 记下纠错后的草稿：手动确认后发出的 user/message 可能比 STT 晚很久，靠文本比对确认它仍是这条语音
+        try {
+          if (pendingVoice && Date.now() < pendingVoice.until) pendingVoice.fixed = normVoiceText(fixed);
+        } catch { /* ignore */ }
         return json(res, 200, { text: fixed });
       } catch (e) {
         return json(res, 500, { error: String(e && e.message || e) });
@@ -1010,6 +1118,7 @@ export function apply(ctx) {
             armedAt = Date.now();
             lastSpoken = ''; lastSpokenAt = 0;
             pending = null;
+            voiceTurn = null; pendingVoice = null;
             synthGen += 1;
             try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
           }
@@ -1020,12 +1129,15 @@ export function apply(ctx) {
           armedAt = 0;
           lastSpoken = ''; lastSpokenAt = 0;
           pending = null;
+          voiceTurn = null; pendingVoice = null;
           synthGen += 1;
           try { if (synthAbort) synthAbort.abort(); } catch { /* ignore */ }
         }
         log('arm', 'on=', body.on, 'session=', body.sessionId, '->', armedSession,
           'pk=', body.pk, 'recs=', body.recs, 'lang=', body.lang);
-        return json(res, 200, { armed: !!armedSession, session: armedSession });
+        // waiting=true：语音发起的轮次还在进行（思考 / 工具调用 / 长任务），客户端据此保持语音模式在线
+        const waiting = !!(armedSession && (voiceTurnLive(armedSession) || synthBusy > 0 || pending));
+        return json(res, 200, { armed: !!armedSession, session: armedSession, waiting });
       } catch (e) {
         return json(res, 400, { error: String(e && e.message || e) });
       }

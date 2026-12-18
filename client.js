@@ -64,6 +64,15 @@ window.__ModuleLoader__.load({
         noteDup: '（重复，已忽略）',
         noteNotHeard: '没听清，请再说一次',
         noteCorrected: '已纠错 · 2 秒后发送',
+        noteWillSend5: '5 秒后自动发送 · 点一下输入框可修改',
+        noteCorrected5: '已纠错 · 5 秒后发送',
+        noteManualSend: '已填入输入框 · 核对后按回车发送（不会自动发）',
+        noteCorrectedManual: '已纠错 · 核对后按回车发送',
+        sendModeLabel: '发送前确认',
+        sendModeHint: '语音转写填入输入框后多久自动发送；「手动」一直等你核对并按回车（做电脑操作、删除、发送这类指令时更稳妥）',
+        sendMode2: '2 秒后自动发送（默认）',
+        sendMode5: '5 秒后自动发送',
+        sendModeManual: '手动：必须按回车才发送',
         noteInputUnavailable: '输入框不可用',
         noteHostIncompat: '宿主版本不兼容或插件未加载，重启 DSH 试试',
         noteSttFailed: '转写失败：${err}',
@@ -147,6 +156,15 @@ window.__ModuleLoader__.load({
         noteDup: '(duplicate, ignored)',
         noteNotHeard: "Didn't catch that — please say it again",
         noteCorrected: 'Corrected · sending in 2s',
+        noteWillSend5: 'Sending in 5 seconds · click the input to edit',
+        noteCorrected5: 'Corrected · sending in 5s',
+        noteManualSend: 'In the composer — check the text, then press Enter (no auto-send)',
+        noteCorrectedManual: 'Corrected — check, then press Enter',
+        sendModeLabel: 'Confirm before sending',
+        sendModeHint: 'How long to wait after the transcript lands in the composer before it is sent. Manual waits for you to check the text and press Enter (safer for computer-use, delete or send commands).',
+        sendMode2: 'Auto-send after 2 seconds (default)',
+        sendMode5: 'Auto-send after 5 seconds',
+        sendModeManual: 'Manual — press Enter to send',
         noteInputUnavailable: 'Input box unavailable',
         noteHostIncompat: 'Host version incompatible or plugin not loaded — try restarting DSH',
         noteSttFailed: 'Transcription failed: ${err}',
@@ -243,6 +261,12 @@ window.__ModuleLoader__.load({
     // 识别语言：auto 或某个语种码；固定后桥不再做语言检测与救援
     const getAsrLang = () => store.get('vt-asr-lang', 'auto');
     const setAsrLang = (v) => store.set('vt-asr-lang', v);
+    // 发送前确认档：'2'（默认 2 秒）/ '5'（5 秒）/ 'manual'（必须按回车，不自动发）
+    const SEND_MODE_KEY = 'vt-send-mode';
+    const getSendMode = () => {
+      const v = store.get(SEND_MODE_KEY, '2');
+      return (v === '5' || v === 'manual') ? v : '2';
+    };
 
     const DEFAULT_VOICE = {
       zh: 'zh-CN-XiaoxiaoNeural',
@@ -328,6 +352,9 @@ window.__ModuleLoader__.load({
       props: null,
       busy: false,
       awaitingReplyAt: 0,   // 已发送、等助手回复：这期间不判空闲
+      serverWaiting: false, // 宿主回报：语音发起的轮次仍在进行（工具调用/长任务期间保持语音模式在线）
+      waitingSince: 0,      // serverWaiting 首次为 true 的时间，客户端另设 20 分钟硬上限兜底
+      manualPendingSince: 0, // 手动确认档：草稿已填入、等用户按回车的时段（最长 2 分钟，期间不按空闲退出）
       utter: null,           // 浏览器原生朗读对象，挂住防 GC
       utterGuard: null,      // 朗读兜底定时器，防状态卡死
     };
@@ -540,6 +567,16 @@ window.__ModuleLoader__.load({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ v: 3, on: true, sessionId: p.sessionId, lang: E.voice }),
+      }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+        if (!d || typeof d.waiting !== 'boolean') return;   // 旧宿主没有该字段
+        if (d.waiting && !E.serverWaiting) E.waitingSince = Date.now();
+        // waiting 由 true→false 时给 20 秒退场缓冲：让音频轮询先把刚合成完的结果取走，再允许空闲退出
+        if (!d.waiting && E.serverWaiting) E.lastActive = Date.now();
+        if (!d.waiting) E.waitingSince = 0;
+        if (d.waiting) E.manualPendingSince = 0;   // 宿主已看到语音轮次开始（手动草稿已发出）
+        const changed = E.serverWaiting !== d.waiting;
+        E.serverWaiting = d.waiting;
+        if (changed) emit();
       }).catch(() => {});
     };
     const disarm = () => {
@@ -574,18 +611,44 @@ window.__ModuleLoader__.load({
       if (E.rec && E.rec.state !== 'inactive') { try { E.rec.stop(); } catch {} }
     };
 
-    // ---------- 2 秒确认窗口 ----------
+    // ---------- 发送前确认窗口（2 秒 / 5 秒 / 手动） ----------
     const cancelDwell = () => {
       if (!E.dwell) return;
-      clearTimeout(E.dwell.timer);
-      window.removeEventListener('keydown', E.dwell.onInteract, true);
-      window.removeEventListener('pointerdown', E.dwell.onInteract, true);
+      if (E.dwell.timer) clearTimeout(E.dwell.timer);
+      if (E.dwell.onInteract) {
+        window.removeEventListener('keydown', E.dwell.onInteract, true);
+        window.removeEventListener('pointerdown', E.dwell.onInteract, true);
+      }
       E.dwell = null;
       note(t('notePaused'));
     };
 
     const beginDwell = (text, ia) => {
-      cancelDwell();
+      const prev = E.dwell;
+      if (prev) {
+        if (prev.timer) clearTimeout(prev.timer);
+        if (prev.onInteract) {
+          window.removeEventListener('keydown', prev.onInteract, true);
+          window.removeEventListener('pointerdown', prev.onInteract, true);
+        }
+        E.dwell = null;
+      }
+      const mode = getSendMode();
+      if (mode === 'manual') {
+        // 手动确认档：不排自动发送定时器，文字留在输入框里，等用户核对后自己按回车。
+        // 一旦用户动键盘/鼠标改草稿就清掉 dwell —— 迟到的纠错结果不能再覆盖用户手改的内容。
+        const onInteract = () => {
+          window.removeEventListener('keydown', onInteract, true);
+          window.removeEventListener('pointerdown', onInteract, true);
+          if (E.dwell && E.dwell.manual) E.dwell = null;
+        };
+        E.dwell = { text, timer: 0, onInteract, manual: true };
+        window.addEventListener('keydown', onInteract, true);
+        window.addEventListener('pointerdown', onInteract, true);
+        note(t('noteManualSend'));
+        return;
+      }
+      const delay = mode === '5' ? 5000 : 2000;
       const onInteract = () => cancelDwell();
       const timer = setTimeout(() => {
         window.removeEventListener('keydown', onInteract, true);
@@ -595,11 +658,11 @@ window.__ModuleLoader__.load({
         note('');
         E.awaitingReplyAt = Date.now();
         try { if (ia && ia.submit) ia.submit(); } catch {}
-      }, 2000);
-      E.dwell = { text, timer, onInteract };
+      }, delay);
+      E.dwell = { text, timer, onInteract, delay };
       window.addEventListener('keydown', onInteract, true);
       window.addEventListener('pointerdown', onInteract, true);
-      note(t('noteWillSend'));
+      note(t(mode === '5' ? 'noteWillSend5' : 'noteWillSend'));
     };
 
     // ---------- 浏览器端转 WAV：不需要 ffmpeg ----------
@@ -678,6 +741,7 @@ window.__ModuleLoader__.load({
             v: 3, audio: b64, sessionId: (E.props || {}).sessionId, lang: E.voice,
             langs: getLangs(), asrLang: getAsrLang(),
             uiLang: String(document.documentElement.getAttribute('lang') || '').split('-')[0].toLowerCase(),
+            sendMode: getSendMode(),
           }),
         });
         const d = await r.json();
@@ -690,6 +754,7 @@ window.__ModuleLoader__.load({
         if (ia && ia.setDraft) {
           ia.setDraft(text);
           beginDwell(text, ia);
+          if (getSendMode() === 'manual') E.manualPendingSince = Date.now();   // 核对期间（最长 2 分钟）不按空闲退出
           // 并行纠错：结果回来再替换，不阻塞发送窗口
           if (store.get('vt-correct', '1') === '1') fetch('/voice-tutor/correct', {
             method: 'POST',
@@ -701,7 +766,8 @@ window.__ModuleLoader__.load({
             if (!E.dwell || E.dwell.text !== text) return;   // 已被取消或用户改过
             try { ia.setDraft(fixed); } catch {}
             beginDwell(fixed, ia);
-            note(t('noteCorrected'));
+            const sm = getSendMode();
+            note(t(sm === 'manual' ? 'noteCorrectedManual' : (sm === '5' ? 'noteCorrected5' : 'noteCorrected')));
           }).catch(() => {});
         } else note(t('noteInputUnavailable'));
       } catch (e) {
@@ -729,7 +795,11 @@ window.__ModuleLoader__.load({
           } else if (E.rec && !E.silence) {
             E.silence = setTimeout(() => { E.silence = null; endClip(); }, SILENCE_MS);
           } else if (!E.rec && E.lastActive && Date.now() - E.lastActive > IDLE_MS
-            && !(E.awaitingReplyAt && Date.now() - E.awaitingReplyAt < 45000)) {
+            && !(E.awaitingReplyAt && Date.now() - E.awaitingReplyAt < 45000)
+            // 宿主说语音轮次还在进行（工具调用 / 电脑操作长任务）：保持语音模式在线，等最终回复；20 分钟硬上限兜底
+            && !(E.serverWaiting && E.waitingSince && Date.now() - E.waitingSince < 1200000)
+            // 手动确认档：草稿已填好、用户正在核对或修改，最多等 2 分钟再按空闲退出（审核期间保持在线）
+            && !(E.manualPendingSince && Date.now() - E.manualPendingSince < 120000)) {
             stop();   // 20 秒没说话：自动退出语音对话
           }
         } else if (E.state === 'speaking') {
@@ -865,9 +935,11 @@ window.__ModuleLoader__.load({
 
     const stop = () => {
       if (E.dwell) {
-        clearTimeout(E.dwell.timer);
-        window.removeEventListener('keydown', E.dwell.onInteract, true);
-        window.removeEventListener('pointerdown', E.dwell.onInteract, true);
+        if (E.dwell.timer) clearTimeout(E.dwell.timer);
+        if (E.dwell.onInteract) {
+          window.removeEventListener('keydown', E.dwell.onInteract, true);
+          window.removeEventListener('pointerdown', E.dwell.onInteract, true);
+        }
         E.dwell = null;
       }
       try { if (E.rec) E.rec.stop(); } catch {}
@@ -877,6 +949,9 @@ window.__ModuleLoader__.load({
       try { if (E.audio) E.audio.pause(); } catch {}
       try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch {}
       E.awaitingReplyAt = 0;
+      E.serverWaiting = false;
+      E.waitingSince = 0;
+      E.manualPendingSince = 0;
       for (const a of (E.audios || [])) { try { a.pause(); } catch {} }
       E.audios = [];
       clearTimeout(E.silence); clearTimeout(E.wait);
@@ -1366,6 +1441,17 @@ window.__ModuleLoader__.load({
             onChange: (e) => setVoice(e.target.value),
           }, voices.map((v) => h('option', { value: v.id, key: v.id },
             String(v.name || v.id).replace(/^Microsoft\s+/, '').replace(/\s+Online.*$/, ''))))) : null,
+        h('label', { style: { ...row, cursor: 'pointer' } },
+          h('span', { style: { width: 96, opacity: .8 } }, t('sendModeLabel')),
+          h('select', {
+            value: getSendMode(),
+            style: { ...sel },
+            onChange: (e) => { store.set(SEND_MODE_KEY, e.target.value); emit(); },
+          }, [
+            ['2', t('sendMode2')], ['5', t('sendMode5')], ['manual', t('sendModeManual')],
+          ].map(([v, label]) => h('option', { value: v, key: v }, label)))),
+        h('div', { style: { fontSize: 12, opacity: .55, lineHeight: '18px' } },
+          t('sendModeHint')),
         h('label', { style: { ...row, cursor: 'pointer' } },
           h('input', {
             type: 'checkbox', checked: store.get('vt-correct', '1') === '1',

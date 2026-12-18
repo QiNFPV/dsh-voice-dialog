@@ -24,6 +24,8 @@ assistant's reply is spoken back. Start talking while it is speaking and it stop
 - **Only voice-triggered replies are spoken** — messages you type stay silent
 - **Stutter collapse** — repeated syllables from speaking hesitantly (来来来来) are collapsed before sending
 - **Robust short utterances** — very short replies (嗯 / 对 / 好的) are recognised in the right language instead of being dropped or turned into English
+- **Confirm before sending** — auto-send after 2 s (default) / 5 s / manual (text only lands in the composer; press Enter yourself). Manual is recommended for computer-use, delete or send commands
+- **Long-task companionship** — a voice-initiated turn keeps its read-aloud eligibility and stays in voice mode while tools run (e.g. SkyDive''s cua_flow) for up to 20 minutes; no setting needed
 - **UI language follows DSH** — the plugin's buttons and settings text switch between Chinese and English together with the host UI language
 - **Local Whisper update check** — optional; watches `faster-whisper` and the local model for new
   versions and lets you update them from the settings page
@@ -185,7 +187,43 @@ Logs: `~/.dsh/voice-tutor.log` (rotated to `.log.1` at 2 MB). The last input mod
 `~/.dsh/voice-tutor-last-input.json`. Detailed notes are in
 [`docs/detailed-guide.en.md`](docs/detailed-guide.en.md).
 
+## Using with SkyDive (voice-driven computer use)
+
+[SkyDive](https://github.com/howtomakeaname/dsh-skydive) (`dsh-skydive`, tool `cua_flow`) is a computer-use accelerator for DSH: preview, batch form edits, stream actions and verify receipts. Its own local voice panel only runs on macOS 26+ (requires `voice: true`); on other platforms this plugin can serve as its voice front end. The two compose loosely through the DSH session — SkyDive needs no changes.
+
+**Recommended flow**
+
+1. Set **Settings → Voice Dialog → Confirm before sending** to **Manual**. Recognized (and corrected) text only lands in the composer and is never submitted automatically; check window names, numbers and negations ("don't delete" / "delete") yourself and press Enter. The default 2-second auto-send suits chatting, not computer actions that persist changes.
+2. Turn on the microphone at the left of the composer and give an instruction with a goal and boundaries, e.g.:
+   - "In Notepad, rename Project Draft to Project Docs — preview first, do not save"
+   - "List Chrome's windows, let me pick one, then observe the current page"
+3. The model calls `cua_flow` (read-only `preview` by default; background execution needs an explicit `background`; system keyboard/mouse `drive` still needs DSH approval). Voice mode does not quit while waiting: the host tracks this voice turn until `turn/end`, refreshing on tool events for up to 20 minutes; intermediate narration and the final reply are both spoken (Edge TTS → DSH `textToSpeech`, e.g. DeepSeek TTS → local TTS bridge → browser speech).
+4. To stop or change your mind mid-sentence, click the composer (Manual has no auto-send) or leave voice mode. To stop a running task use DSH's stop button / `cua_flow`'s `stop`.
+
+**Notes**
+
+- Speech recognition has latency and can mishear homophones, numbers or window names. For delete, send, pay or permission changes, always check the text in the composer and SkyDive's preview / approval first.
+- SkyDive's voice panel (macOS 26+) and DSH's native read-aloud button (`dsh-read-aloud-bundle`) share the same DeepSeek TTS billing. Do not run this plugin's microphone and SkyDive's panel at the same time (they fight over the mic and record each other's playback). This plugin never presses the native speaker button; clicking it bills once more.
+- Only the assistant's text replies (including intermediate narration) are spoken; `cua_flow` tool receipts (control trees, frames, JSON) are not read out.
+- Whether the model decides to call `cua_flow` depends on the session's agent preset and tool permissions; voice only delivers the words into the session.
 ## Changelog
+
+### 0.2.2
+
+- **Long-task voice companionship (for computer-use tools such as SkyDive's `cua_flow`).** Previously, if the final reply did not arrive within 60 seconds of voice input it was not read aloud, and the client left voice mode on idle after 45 seconds of waiting — so batch/streaming computer operations that run for tens of seconds to minutes were cut off. Now:
+  - The host tracks a *voice turn*: it starts at a voice input and ends at that session's `turn/end` (or when the user types instead, or leaves voice mode). Any event (`step/*`, `tool/call`, `tool/result`, …) keeps the turn alive, with a hard cap of 20 minutes per turn. Intermediate narration and the final reply of that turn are all spoken; after the turn ends the rule returns to "only voice-triggered replies are read".
+  - The `/voice-tutor/arm` heartbeat response now carries `waiting`: `true` while a voice turn is running, synthesis is in flight or audio is waiting to be picked up. The client uses it to skip the 20-second idle exit while awaiting a reply (with its own 20-minute hard cap as a safety net).
+- **New "Confirm before sending" setting: auto-send after 2 seconds (default) / after 5 seconds / manual (press Enter to send).** In manual mode the recognized (and corrected) text is only placed in the composer and never submitted automatically; you check it and press Enter. The host still treats that manually confirmed message as voice-originated (a 2-minute confirmation window), so its reply is read aloud as usual. Safer for delete/send/amount/file computer commands.
+- The host only opens a voice turn once it receives a user message whose text matches that voice draft (raw or corrected, small edits tolerated; text you type after cancelling auto-send is never mistaken for voice). Confirmation window: 10 s for the 2-second mode, 13 s for the 5-second mode, 2 minutes for manual.
+- README gained a "Using with SkyDive" section: manual confirmation mode, long-task companionship, `cua_flow` examples, and coexistence notes for SkyDive's voice panel / the native speaker button.
+
+### 0.2.1
+
+- **Deeper integration with DSH's own read-aloud (`textToSpeech`).** DSH 0.3's read-aloud bundle (the speaker button under each assistant reply) and this plugin share the same `textToSpeech` registry (DeepSeek TTS: voices `stella` / `tide`, 24 kHz 16-bit mono PCM, billed per submitted character; the voice is chosen in DSH's read-aloud settings). The plugin already calls that service when Edge TTS is unavailable; it now:
+  - trips a breaker by `SpeechSynthesisError.code` — `sign-in-required` / `api-key-invalid` / `quota-exceeded` cool down for 5 minutes, `rate-limited` for 60 seconds, any other error (timeouts, service failures, empty audio …) for 5 minutes after three consecutive failures counted across replies (an Edge success in between does not reset the count; a change of sign-in state or provider clears the breaker); `text-rejected` neither trips nor retries. Text is stripped of markdown/code/URLs before it is sent to DSH TTS (same for the external TTS), and an empty result is not sent at all. No more waiting on a known-bad paid provider for every reply, and faster fallback to the local bridge or browser speech.
+  - skips the provider outright when the text exceeds its `maxCharacters`, instead of sending a request that is bound to be rejected.
+  - logs `engine=` on `synth-ok` (`edge` / `dsh-tts` / `external` / `bridge`).
+- The native read-aloud button and this plugin do not conflict: the plugin only reads replies triggered by voice input; if both are in use, clicking the native button bills DeepSeek TTS once more.
 
 ### 0.2.0
 
