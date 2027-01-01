@@ -1,8 +1,8 @@
-DSH Voice Dialog · v0.2.2 · Local installation notes
+DSH Voice Dialog · v0.3.0 · Local installation notes
 ====================================================
 
 Language: this is the English edition; the Chinese edition is 安装说明.txt.
-Version: 0.2.2 (DSH 0.3.0-rc.2 compatibility: routes use WebServer auth required, settings moved to settings.section, DSH textToSpeech fallback)
+Version: 0.3.0 (DSH 0.4.0-rc.2 compatibility; 0.2.2 targeted DSH 0.3.0-rc.2: WebServer auth required routes, settings.section, DSH textToSpeech fallback)
 
 What is in this release
 -----------------------
@@ -19,7 +19,7 @@ What is in this release
 
 Requirements
 ------------
-- DSH desktop 0.3.0-rc.2 or newer 0.3.x, able to start normally (use 0.1.5 on 0.2.x)
+- DSH desktop 0.4.0-rc.2 or newer 0.4.x, able to start normally (use 0.2.2 on 0.3.x, 0.1.5 on 0.2.x)
 - The default setup needs no Python, no ffmpeg and no extra service
 - Speech output defaults to Microsoft Edge TTS (speech.platform.bing.com must be reachable); on failure it uses DSH textToSpeech (e.g. DeepSeek TTS), then browser speech synthesis
 - The local Whisper update check only applies to a local ASR bridge. Default assumptions:
@@ -31,11 +31,11 @@ Requirements
 1. Install
 ----------
 Option A (recommended, let DSH install it):
-  Put dsh-voice-dialog-0.2.0.tgz in a permanent location (not /tmp or %TEMP%), then use the DSH
+  Put dsh-voice-dialog-0.3.0.tgz in a permanent location (not /tmp or %TEMP%), then use the DSH
   plugin manager and choose "install from file".
 
 Option B (command line):
-  dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
+  dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.3.0.tgz
   Then add "dsh-voice-dialog" to the profile's dsh.profile.bundles and fully restart DSH.
 
 Manual copy:
@@ -50,13 +50,15 @@ Manual copy:
    - Press any key or click the composer during those 2 seconds to pause sending; press Enter when
      you are done editing
 4. The reply is spoken; speak while it is playing to interrupt
-5. Voice mode exits after 10 seconds without speech
+5. Voice mode exits after about 20 seconds without speech
 
 3. Settings
 -----------
-Settings → Plugins → Voice Dialog
-  - Languages in the picker: which languages appear in the dropdown (Auto / Chinese / English /
-    Japanese by default)
+Settings → Voice Dialog (DSH 0.4+; the same settings also appear on the plugin's detail page)
+  - Confirm before sending: auto-send after 2 seconds (default) / 5 seconds, or Manual (the text only lands in the composer; press Enter yourself). Manual is recommended for computer-use commands
+  - Recognition language: auto or one pinned language (steadier for short replies)
+  - Long-task companionship: a voice-initiated turn keeps voice mode and read-aloud alive while tools run (e.g. SkyDive's cua_flow), up to 20 minutes
+  - Languages in the picker: which languages appear in the dropdown (six by default: Chinese / English / Japanese / Korean / Spanish / French)
   - Auto-correct: fixes recognition errors (sentences with long digit strings are skipped)
   - Local Whisper update check:
       auto-check switch (on by default), interval (6/12/24/72 hours), Check now
@@ -85,4 +87,4 @@ a new ordinary chat session, or leave voice mode before continuing the discussio
 - Whisper update fails: inspect wu-apply / pip / restart errors and the rollback result in the log;
   the old model cache is never deleted
 
-Version 0.2.2 · MIT License · Upstream https://github.com/QiNFPV/dsh-voice-dialog
+Version 0.3.0 · MIT License · Upstream https://github.com/QiNFPV/dsh-voice-dialog

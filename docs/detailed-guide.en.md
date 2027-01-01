@@ -3,6 +3,8 @@
 The README explains how to use the plugin; this document covers implementation details, external
 APIs, update checking and troubleshooting.
 
+Applies to DSH 0.4.0-rc.2 and newer 0.4.x; use plugin 0.2.2 on DSH 0.3.x and 0.1.5 on DSH 0.2.x.
+
 ## Workflow
 
 ```
@@ -18,7 +20,7 @@ Host routes: `/voice-tutor/stt`, `/voice-tutor/correct`, `/voice-tutor/arm`,
 `/voice-tutor/audio`, `/voice-tutor/voices`, `/voice-tutor/config`,
 `/voice-tutor/whisper-update`, `/voice-tutor/whisper-update/check`,
 `/voice-tutor/whisper-update/apply`, `/voice-tutor/debug`.
-Every route is registered with `auth: 'required'`: on DSH 0.3 the WebServer checks sign-in and Host/Origin and hands the owner peer to the handler; on older DSH it falls back to `connection.requestRejection`, and with neither it answers 503.
+Every route is registered with `auth: 'required'`: on DSH 0.3+ the WebServer checks sign-in and Host/Origin and hands the owner peer to the handler; on older DSH it falls back to `connection.requestRejection`, and with neither it answers 503.
 
 ## Voice session behaviour
 
@@ -42,7 +44,7 @@ Tried in order; each failure falls back to the next:
    multipart fields `file` + `model`, returning `{"text": "..."}`.
    Works with OpenAI, Groq, SiliconFlow, Azure OpenAI and self-hosted gateways.
 2. **Local Whisper bridge** — `http://127.0.0.1:8789/v1/audio/transcriptions` (optional)
-3. **DSH `speechToText`** — provided by the DSH voice-input bundle: on DSH 0.3 it uses cloud recognition (deepseek-asr) by default when a DeepSeek account / API key is available, with local SenseVoice also selectable
+3. **DSH `speechToText`** — provided by the DSH voice-input bundle: on DSH 0.3+ it uses cloud recognition (deepseek-asr) by default when a DeepSeek account / API key is available, with local SenseVoice also selectable
 
 ## Speech backends
 
@@ -76,7 +78,6 @@ ffmpeg is available, the host converts it as a compatibility fallback.
 ## Voices
 
 - 18 built-in Edge languages (Chinese / English / Japanese / Korean / French / German / Spanish / Italian / Portuguese / Russian / Arabic / Hindi / Thai / Vietnamese / Turkish / Dutch / Polish / Swedish)
-  Italian / Portuguese / Russian)
 - `voice: "auto"` picks a voice based on the reply's main language
 - Japanese kanji annotations such as `写真（しゃしん）` are stripped before speaking so they are not
   read twice

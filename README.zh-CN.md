@@ -27,15 +27,14 @@ DeepSeek Harness 的**连续语音对话**插件：点一下麦克风，之后�
 
 ## 要求
 
-- DeepSeek Harness 0.3.0-rc.2 或更高（0.3.x；0.2.x 请用 0.1.5）
+- DeepSeek Harness 0.4.0-rc.2 或更高（0.4.x；0.3.x 请用 0.2.2）
 - 默认配置不需要 Python、不需要 ffmpeg、不需要额外服务
 - 朗读默认走微软 Edge TTS，需要能访问 `speech.platform.bing.com`；失败时回落到 DSH 自带的 `textToSpeech`（如 DeepSeek TTS），再不行用本机 TTS 桥，最后用浏览器朗读
 - 可选：本机跑一个 Whisper 桥（`faster-whisper`），识别更准
 
 ## 安全说明
 
-- 每个 /voice-tutor/* 路由注册时都带 `auth: 'required'`，由 DSH 0.3 的 WebServer 先做 Host/Origin 围栏和登录校验，再把已认证的 owner peer 交给处理函数；跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉。旧版 DSH 没有路由级 auth 时，仍回落到 `connection.requestRejection`，两者都没有就失败关闭（503）。
-equestRejection，与 DSH 自带路由同一道围栏）：跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉，只有已登录的 DSH 会话能访问。
+- 每个 /voice-tutor/* 路由注册时都带 `auth: 'required'`，由 DSH 的 WebServer（0.3+，含 0.4）先做 Host/Origin 围栏和登录校验，再把已认证的 owner peer 交给处理函数；跨站调用和 DNS 重绑定在任何处理逻辑之前就被拒掉。旧版 DSH 没有路由级 auth 时，仍回落到 `connection.requestRejection`，两者都没有就失败关闭（503）。
 - API Key 只写不读：GET /voice-tutor/config 只回「是否已设置」，不回原文；设置页里可以显式清除。
 - 外接接口只接受 http(s) 地址，保存非 http 的 URL 会被拒绝。
 - 执行 Whisper / 模型更新，除了界面二次确认，还要求同会话下发的一次性 token（90 秒有效、只能用一次）。
@@ -47,7 +46,7 @@ equestRejection，与 DSH 自带路由同一道围栏）：跨站调用和 DNS �
 ### 用发布包安装
 
 1. 从 [Releases](https://github.com/QiNFPV/dsh-voice-dialog/releases) 下载
-   `dsh-voice-dialog-0.2.0.tgz`。
+   `dsh-voice-dialog-0.3.0.tgz`。
 2. 把文件放到一个固定位置（不要放 `/tmp` 或 `%TEMP%`），然后用 DSH 的插件管理器安装
    （设置 → 插件 → 从文件安装）。
 3. 确认 profile 的 bundle 列表里有 `dsh-voice-dialog`，然后完全退出 DSH 再打开。
@@ -55,7 +54,7 @@ equestRejection，与 DSH 自带路由同一道围栏）：跨站调用和 DNS �
 等价的命令行方式：
 
 ```bash
-dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
+dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.3.0.tgz
 ```
 
 然后把 `dsh-voice-dialog` 加入 profile 的 `dsh.profile.bundles`，重启 DSH。
@@ -86,6 +85,8 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
 
 - **识别语言**：自动或固定某一种；固定后短句（嗯 / 对 / 好的）不会被判成别的语言
 - **语言勾选**：决定下拉里出现哪些语言（默认 6 种：中文 / English / 日本語 / 한국어 / Español / Français）
+- **发送前确认**：2 秒后自动发送（默认）/ 5 秒后自动发送 / 手动（文字只进输入框，核对后自己按回车）；做电脑操作、删除、发送类指令建议手动
+- **长任务陪同**：语音发起的轮次在工具调用（如 SkyDive 的 `cua_flow`）期间保持语音模式与朗读，最长 20 分钟，无需设置
 - **显示全部音色（高级）**：可选更多 Edge 音色
 - **识别结果自动纠错**：修正明显的错字；含长数字的句子跳过
 - **外接接口（可选）**：填写 OpenAI 兼容的识别 / 合成地址与密钥，留空即用内置
@@ -188,6 +189,12 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
 ## 更新记录
 
 
+### 0.3.0
+
+- **适配 DSH 0.4.0-rc.2。** DSH 0.4 会拒绝 `engines.dsh: ^0.3.0-rc.2` 的 0.2.2：升级后插件被跳过，`/voice-tutor/*` 全部 404。本版把 `engines.dsh` 改为 `^0.4.0-rc.2`（DSH 0.3.x 请留在 0.2.2；0.2.x 请用 0.1.5）。
+- **对照 0.4.0-rc.2 升级指南逐项核对**：本插件用到的 `webServer.register({ auth: 'required' })` + handler `peer`、`ctx.get('speechToText')` 的 `resolve/transcribe`、`ctx.get('textToSpeech')` 的 `snapshot/resolve/synthesize` 与 `SpeechSynthesisError.code`、`llm.stream`（provider `deepseek-account` / 模型 `deepseek-flash`）、`session/event`（`user/message` / `assistant/message` / `turn/end`）、客户端 `settings.section` / `plugins.bundle.config` / `conversation.input.left` 槽位在 0.4 均保持兼容，无需改业务代码。
+- 0.4 的破坏性变更（`timer` 服务键改为 `std:timer`、`ctx.on` 不再接受布尔 `prepend`、`connection:authentication` 冒号键、workspace/session-search/forge/PTC 等）都不在本插件的使用范围内；DeepSeek TTS 仍为 `stella` / `tide` 音色，`maxCharacters` 仍按 5000 计费上限折算。
+- README / 安装说明 / 详细说明同步为 0.4.0-rc.2 要求；本机 profile 重新安装 0.3.0 后验证 apply 与路由准入（未认证 401）。
 ### 0.2.2
 
 - **长任务语音陪同（为电脑操作类工具准备，如 SkyDive 的 `cua_flow`）。** 以前语音输入后 60 秒内没出最终回复就不再朗读，客户端等回复超过 45 秒还会按空闲退出语音模式——跑几十秒到几分钟的批量/流式电脑操作基本都会被掐断。现在：
@@ -222,10 +229,7 @@ dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
 
 ### 0.1.4
 
-- **安全：/voice-tutor/* 每个路由都先做准入校验。** 每个请求先向 DSH 的 connection 服务要一次
-  
-equestRejection：Host/Origin 围栏和登录态在任何处理逻辑之前生效，拿不到该服务时失败关闭（503）。
-  跨站调用与 DNS 重绑定再也碰不到配置、识别、合成和更新任务。
+- **安全：/voice-tutor/* 每个路由都先做准入校验。** 每个请求在任何处理逻辑之前先通过 DSH 的登录与 Host/Origin 准入（早期由插件的 connection.requestRejection 完成，DSH 0.3+ 改由 WebServer 的 `auth: 'required'` 做并传入 owner peer）；拿不到准入时失败关闭（503）。跨站调用与 DNS 重绑定再也碰不到配置、识别、合成和更新任务。
 - **API Key 只写不读。** GET /voice-tutor/config 回 keySet 标志而不是 key 原文；留空保存保持原值，
   设置页新增显式的「清除密钥」按钮；外接接口只接受 http(s) 地址。
 - **更新确认一次性化。** GET /voice-tutor/whisper-update 下发 90 秒、单次使用的 token，
@@ -235,7 +239,7 @@ equestRejection：Host/Origin 围栏和登录态在任何处理逻辑之前生�
 
 ### 0.1.3
 
-- **新增：本地 Whisper 自动更新检查。** 设置 → 插件 → 语音对话里新增「自动检查本地 Whisper
+- **新增：本地 Whisper 自动更新检查。** 设置 → 语音对话里新增「自动检查本地 Whisper
   更新」开关（默认开启）、检查间隔（6/12/24/72 小时）、「立即检查」按钮，以及显示当前/最新
   `faster-whisper` 版本和模型本地/远程 revision 的状态区。有更新时麦克风旁边会出现小提示，
   更新需要二次确认，并会安全地重启 ASR 桥。
@@ -274,10 +278,10 @@ equestRejection：Host/Origin 围栏和登录态在任何处理逻辑之前生�
 
 ## 兼容性说明
 
-- 需要 DSH 0.3.0-rc.2 或更高 0.3.x；已在 0.3.0-rc.2（Windows 桌面版）上验证。DSH 0.2.x 请用 0.1.5。
+- 需要 DSH 0.4.0-rc.2 或更高 0.4.x；已在 0.4.0-rc.2（Windows 桌面版）上验证。DSH 0.3.x 请用 0.2.2，DSH 0.2.x 请用 0.1.5。
 - 客户端只依赖加载器内建的 `react`，不需要注入任何运行时包（`dsh.client.inject` 为 `[]`）。
 - 宿主侧依赖 `ws`（纯 JS，无安装脚本）。
-- 识别顺序：外接 ASR（可选）→ 本机 Whisper 桥 → DSH `speechToText`（DSH 0.3 默认可能是 DeepSeek 云端识别）；朗读顺序：外接 TTS（可选）→ 进程内 Edge TTS → DSH `textToSpeech` → 本机 TTS 桥 → 浏览器 `speechSynthesis`。
+- 识别顺序：外接 ASR（可选）→ 本机 Whisper 桥 → DSH `speechToText`（DSH 0.3+ / 0.4 默认可能是 DeepSeek 云端识别）；朗读顺序：外接 TTS（可选）→ 进程内 Edge TTS → DSH `textToSpeech` → 本机 TTS 桥 → 浏览器 `speechSynthesis`。
 - `ffmpeg` 只在收到非 WAV 音频时作为兜底转码，可以不装；可用 `VOICE_TUTOR_FFMPEG` 覆盖。
 - 配置与日志都落在 `~/.dsh/`，多平台一致；删除该目录下的 `voice-tutor-config.json`
   即可恢复默认设置。

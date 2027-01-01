@@ -25,22 +25,21 @@ assistant's reply is spoken back. Start talking while it is speaking and it stop
 - **Stutter collapse** — repeated syllables from speaking hesitantly (来来来来) are collapsed before sending
 - **Robust short utterances** — very short replies (嗯 / 对 / 好的) are recognised in the right language instead of being dropped or turned into English
 - **Confirm before sending** — auto-send after 2 s (default) / 5 s / manual (text only lands in the composer; press Enter yourself). Manual is recommended for computer-use, delete or send commands
-- **Long-task companionship** — a voice-initiated turn keeps its read-aloud eligibility and stays in voice mode while tools run (e.g. SkyDive''s cua_flow) for up to 20 minutes; no setting needed
+- **Long-task companionship** — a voice-initiated turn keeps its read-aloud eligibility and stays in voice mode while tools run (e.g. SkyDive's cua_flow) for up to 20 minutes; no setting needed
 - **UI language follows DSH** — the plugin's buttons and settings text switch between Chinese and English together with the host UI language
 - **Local Whisper update check** — optional; watches `faster-whisper` and the local model for new
   versions and lets you update them from the settings page
 
 ## Requirements
 
-- DeepSeek Harness 0.3.0-rc.2 or newer (0.3.x; use 0.1.5 on 0.2.x)
+- DeepSeek Harness 0.4.0-rc.2 or newer (0.4.x; use 0.2.2 on 0.3.x)
 - No Python, no ffmpeg and no separate service are required for the default setup
 - Speech output defaults to Microsoft Edge TTS, so `speech.platform.bing.com` must be reachable; when it fails the plugin falls back to DSH's own `textToSpeech` (e.g. DeepSeek TTS), then a local TTS bridge, then browser speech synthesis
 - Optional: a local Whisper bridge (`faster-whisper`) for better recognition accuracy
 
 ## Security
 
-- Every /voice-tutor/* route is registered with `auth: 'required'`: the DSH 0.3 WebServer applies the Host/Origin fence and sign-in check first and hands the authenticated owner peer to the handler, so cross-site calls and DNS rebinding are rejected before any handler runs. On older DSH releases without route-level auth it still falls back to `connection.requestRejection`; with neither, it fails closed (503).
-equestRejection, same fence as DSH's own routes): cross-site calls and DNS rebinding are rejected before any handler runs, and only the authenticated DSH session gets through.
+- Every /voice-tutor/* route is registered with `auth: 'required'`: the DSH WebServer (0.3+, including 0.4) applies the Host/Origin fence and sign-in check first and hands the authenticated owner peer to the handler, so cross-site calls and DNS rebinding are rejected before any handler runs. On older DSH releases without route-level auth it still falls back to `connection.requestRejection`; with neither, it fails closed (503).
 - API keys are write-only: GET /voice-tutor/config only reports whether a key is set, never its value. Keys are cleared explicitly from the settings page.
 - External endpoints must be http(s); saving a non-http URL is refused.
 - Applying a Whisper / model update requires a one-time token issued to the same session (valid for 90 seconds, single use) on top of the confirmation dialog.
@@ -51,7 +50,7 @@ equestRejection, same fence as DSH's own routes): cross-site calls and DNS rebin
 
 ### From the release package
 
-1. Download `dsh-voice-dialog-0.2.0.tgz` from
+1. Download `dsh-voice-dialog-0.3.0.tgz` from
    [Releases](https://github.com/QiNFPV/dsh-voice-dialog/releases).
 2. Put the file somewhere permanent (not `/tmp` or `%TEMP%`), then install it with the DSH plugin
    manager (`Settings → Plugins → Install from file`).
@@ -60,7 +59,7 @@ equestRejection, same fence as DSH's own routes): cross-site calls and DNS rebin
 Command line equivalent:
 
 ```bash
-dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
+dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.3.0.tgz
 ```
 
 Then add `dsh-voice-dialog` to `dsh.profile.bundles` in the profile and restart DSH.
@@ -81,10 +80,9 @@ Bilingual install notes are included in the package: [`安装说明.txt`](安装
 3. The recognized text is placed in the composer and sent automatically after 2 s. Press any key or
    click the composer to pause that timer, edit the text, then press Enter.
 4. The reply is spoken. Speak while it is playing to interrupt it.
-5. Click the microphone again, or stay silent for 10 s, to leave voice mode.
+5. Click the microphone again, or stay silent for about 20 s, to leave voice mode.
 
 The language dropdown next to the microphone selects the **voice used for speaking**. Recognition detects the language automatically by default, or follows the recognition language pinned in Settings.
-Recognition detects the language automatically by default, or follows the recognition language pinned in Settings.
 
 ## Settings
 
@@ -92,8 +90,9 @@ Recognition detects the language automatically by default, or follows the recogn
 
 - **Recognition language** — auto or one pinned language; pinning keeps short replies (嗯 / 对 / 好的) from being classified as another language
 - **Languages in the picker** — which languages appear in the dropdown (six by default: Chinese / English / Japanese / Korean / Spanish / French)
-  Japanese by default)
 - **Show all voices (advanced)** — expose every available Edge voice
+- **Confirm before sending** — auto-send after 2 s (default) / 5 s / manual (text only lands in the composer; press Enter yourself). Manual is recommended for computer-use, delete or send commands
+- **Long-task companionship** — a voice-initiated turn keeps its read-aloud eligibility and stays in voice mode while tools run (e.g. SkyDive's cua_flow) for up to 20 minutes; no setting needed
 - **Auto-correct recognition** — fix obvious errors; sentences with long digit strings are skipped
 - **External APIs (optional)** — OpenAI-compatible speech-to-text / text-to-speech endpoints and
   keys; leave empty to use the built-in backends
@@ -208,6 +207,12 @@ Logs: `~/.dsh/voice-tutor.log` (rotated to `.log.1` at 2 MB). The last input mod
 - Whether the model decides to call `cua_flow` depends on the session's agent preset and tool permissions; voice only delivers the words into the session.
 ## Changelog
 
+### 0.3.0
+
+- **DSH 0.4.0-rc.2 compatibility.** DSH 0.4 refuses 0.2.2 because of `engines.dsh: ^0.3.0-rc.2`: after the upgrade the plugin is skipped and every `/voice-tutor/*` route returns 404. This release raises `engines.dsh` to `^0.4.0-rc.2` (stay on 0.2.2 for DSH 0.3.x; use 0.1.5 on 0.2.x).
+- **Checked item by item against the 0.4.0-rc.2 upgrade guides**: every surface this plugin uses — `webServer.register({ auth: 'required' })` + handler `peer`, `ctx.get('speechToText')`'s `resolve/transcribe`, `ctx.get('textToSpeech')`'s `snapshot/resolve/synthesize` and `SpeechSynthesisError.code`, `llm.stream` (provider `deepseek-account`, model `deepseek-flash`), `session/event` (`user/message` / `assistant/message` / `turn/end`) and the client slots `settings.section` / `plugins.bundle.config` / `conversation.input.left` — is unchanged in 0.4; no business-code change was required.
+- None of the 0.4 breaking changes (`timer` key moved to `std:timer`, `ctx.on` boolean `prepend` shorthand removed, `connection:authentication` colon keys, workspace / session-search / forge / PTC changes) are in this plugin's surface. DeepSeek TTS still offers `stella` / `tide` with the 5000-character billing limit.
+- README, install notes and detailed guides now state the 0.4.0-rc.2 requirement; reinstalling 0.3.0 in the local profile verified `apply` and route admission (401 unauthenticated).
 ### 0.2.2
 
 - **Long-task voice companionship (for computer-use tools such as SkyDive's `cua_flow`).** Previously, if the final reply did not arrive within 60 seconds of voice input it was not read aloud, and the client left voice mode on idle after 45 seconds of waiting — so batch/streaming computer operations that run for tens of seconds to minutes were cut off. Now:
@@ -243,23 +248,23 @@ Logs: `~/.dsh/voice-tutor.log` (rotated to `.log.1` at 2 MB). The last input mod
 
 ### 0.1.4
 
-- **Security: every /voice-tutor/* route now checks admission first.** Each request asks the DSH
-  connection service for a rejection (
-equestRejection): the Host/Origin fence and the logged-in
-  session are enforced before any handler runs, and the plugin fails closed (503) if the service is
-  unavailable. Cross-site calls and DNS rebinding no longer reach config, STT, TTS or the update job.
+- **Security: every /voice-tutor/* route now checks admission first.** Each request passes through
+  DSH's Host/Origin and sign-in admission before any handler runs (originally via the connection
+  service's requestRejection, from DSH 0.3 on through WebServer `auth: 'required'` and the owner
+  peer); the plugin fails closed (503) when admission is unavailable. Cross-site calls and DNS
+  rebinding no longer reach config, STT, TTS or the update job.
 - **API keys are write-only.** GET /voice-tutor/config returns keySet flags instead of key values;
   saving with an empty key keeps the stored one, and the settings page has an explicit *Clear key*
   button. External endpoint URLs are restricted to http(s).
 - **Update confirmation is single-use.** GET /voice-tutor/whisper-update issues a token valid for
-  90 seconds and one pply call; POST /voice-tutor/whisper-update/apply requires it on top of
+  90 seconds and one apply call; POST /voice-tutor/whisper-update/apply requires it on top of
   confirm: true. A bare confirm can no longer run pip install and restart the bridge.
 - A **Security** section above documents the trust model, the plaintext settings file, and the Edge
   TTS disclosure.
 
 ### 0.1.3
 
-- **New: local Whisper auto-update check.** Settings → Plugins → Voice Dialog now has an
+- **New: local Whisper auto-update check.** Settings → Voice Dialog now has an
   "Auto-check local Whisper updates" switch (on by default), an interval (6/12/24/72 hours), a
   "Check now" button, and a status block showing the installed/latest `faster-whisper` version and
   the local/remote model revision. When an update exists, a small badge appears next to the
@@ -302,11 +307,10 @@ window, external APIs, Edge TTS output and barge-in.
 
 ## Compatibility
 
-- Requires DSH 0.3.0-rc.2 or newer 0.3.x; validated on 0.3.0-rc.2 (Windows desktop). Use 0.1.5 on DSH 0.2.x.
+- Requires DSH 0.4.0-rc.2 or newer 0.4.x; validated on 0.4.0-rc.2 (Windows desktop). Use 0.2.2 on DSH 0.3.x and 0.1.5 on DSH 0.2.x.
 - The client only depends on the loader's built-in `react`; `dsh.client.inject` is `[]`.
 - The host depends on `ws` (pure JS, no install script).
 - Recognition order: external ASR (optional) → local Whisper bridge → DSH `speechToText` (which may now default to DeepSeek cloud recognition); speech order: external TTS (optional) → in-process Edge TTS → DSH `textToSpeech` → local TTS bridge → browser `speechSynthesis`.
-  needs no extra service.
 - `ffmpeg` is only a fallback for non-WAV audio and is optional; override it with
   `VOICE_TUTOR_FFMPEG`.
 - Config and logs live in `~/.dsh/`; delete `voice-tutor-config.json` there to reset settings.

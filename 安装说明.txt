@@ -1,8 +1,8 @@
-DSH 语音对话 · v0.2.2 · 本地安装说明
+DSH 语音对话 · v0.3.0 · 本地安装说明
 =====================================
 
 语言：本文件是简体中文版；英文版见 install-notes.en.txt。
-版本：0.2.2（适配 DSH 0.3.0-rc.2：路由认证改用 WebServer auth required，设置页迁到 settings.section，新增 DSH textToSpeech 朗读兜底）
+版本：0.3.0（适配 DSH 0.4.0-rc.2；0.2.2 面向 DSH 0.3.0-rc.2：路由 auth required、settings.section 设置页、DSH textToSpeech 朗读兜底）
 
 本版包含什么
 ------------
@@ -17,7 +17,7 @@ DSH 语音对话 · v0.2.2 · 本地安装说明
 
 要求
 ----
-· DSH 桌面版 0.3.0-rc.2 或更高 0.3.x，能正常启动（0.2.x 请用 0.1.5）
+· DSH 桌面版 0.4.0-rc.2 或更高 0.4.x，能正常启动（0.3.x 请用 0.2.2；0.2.x 请用 0.1.5）
 · 默认不需要 Python、不需要 ffmpeg、不需要额外服务
 · 朗读默认走微软 Edge TTS（需要能访问 speech.platform.bing.com）；失败时改用 DSH 自带的 textToSpeech（如 DeepSeek TTS），再不行用浏览器朗读
 · 本地 Whisper 更新检查只对「本机 ASR 桥」有意义，默认假定：
@@ -29,11 +29,11 @@ DSH 语音对话 · v0.2.2 · 本地安装说明
 一、安装
 --------
 方式 A（推荐，让 DSH 自己装）：
-  把 dsh-voice-dialog-0.2.0.tgz 放到固定位置（不要放 /tmp 或 %TEMP%），
+  把 dsh-voice-dialog-0.3.0.tgz 放到固定位置（不要放 /tmp 或 %TEMP%），
   然后在 DSH 的插件管理器里选择从文件安装。
 
 方式 B（命令行）：
-  dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.2.0.tgz
+  dsh plugin --profile desktop add /path/to/dsh-voice-dialog-0.3.0.tgz
   然后把 "dsh-voice-dialog" 加入 profile 的 dsh.profile.bundles，完全退出 DSH 再打开。
 
 手动复制：
@@ -51,8 +51,11 @@ DSH 语音对话 · v0.2.2 · 本地安装说明
 
 三、设置
 --------
-设置 → 插件 → 语音对话
-  · 语言勾选：决定输入框旁边下拉里的语言（默认 自动/中文/English/日本語）
+设置 → 语音对话（DSH 0.4+；在「插件」页打开本插件详情也能看到同一份设置）
+  · 发送前确认：2 秒后自动发送（默认）/ 5 秒后自动发送 / 手动（文字只进输入框，核对后自己按回车）；电脑操作指令建议手动
+  · 识别语言：自动或固定某一种（短句更稳）
+  · 长任务陪同：语音发起的回合在工具调用（如 SkyDive 的 cua_flow）期间保持语音模式与朗读，最长 20 分钟
+  · 语言勾选：决定输入框旁边下拉里的语言（默认 6 种：中文 / English / 日本語 / 한국어 / Español / Français）
   · 自动纠错：修正错字（含长数字的句子跳过，避免改错号码）
   · 本地 Whisper 更新检查：
       自动检查开关（默认开）、检查间隔（6/12/24/72 小时）、立即检查
@@ -77,4 +80,4 @@ DSH 语音对话 · v0.2.2 · 本地安装说明
 · Whisper 更新失败 → 看日志里的 wu-apply / pip / 重启错误和回滚结果；
   旧模型缓存不会被删除
 
-版本 0.2.2 · MIT License · 上游 https://github.com/QiNFPV/dsh-voice-dialog
+版本 0.3.0 · MIT License · 上游 https://github.com/QiNFPV/dsh-voice-dialog
